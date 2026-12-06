@@ -83,6 +83,17 @@ function frameStepTime(time, steps, fps) {
   return (shownFrame + steps + 0.5) / fps
 }
 
+// A failed edit shows a short message in the viewer that soon fades; the log
+// keeps the reason so the Logs view can show what broke.
+function logEditFailure(scope, err, path) {
+  window.winraid?.log?.write?.({
+    scope,
+    level: 'error',
+    message: err?.message || String(err),
+    details: { path },
+  })?.catch?.(() => {})
+}
+
 // Capture the current frame of a <video> element to a Blob in the given format.
 // fmt is a SNAPSHOT_FORMATS triple: { mime, ext, quality }.
 function captureVideoFrame(videoEl, fmt) {
@@ -1250,6 +1261,7 @@ export default function QuickLookOverlay({
       setSnapMsg(`Saved ${name}`)
       snapMsgTimerRef.current = setTimeout(() => setSnapMsg(null), 2200)
     } catch (err) {
+      logEditFailure('snapshot', err, file.path)
       clearTimeout(snapMsgTimerRef.current)
       setSnapMsg(err.message || 'Snapshot failed')
       snapMsgTimerRef.current = setTimeout(() => setSnapMsg(null), 2200)
@@ -1317,6 +1329,7 @@ export default function QuickLookOverlay({
         onNavigate?.(newFile)
       }
     } catch (err) {
+      logEditFailure('crop', err, cropFile.path)
       setCropError(err.message)
     } finally {
       setCropSaving(false)
@@ -1374,6 +1387,7 @@ export default function QuickLookOverlay({
         onFileChanged?.(job.file.path)
       }
     } catch (err) {
+      logEditFailure('rotate', err, job.file.path)
       showImageRotateError(err.message ?? 'Rotate failed')
     } finally {
       setImageRotateJob(null)
@@ -1381,6 +1395,7 @@ export default function QuickLookOverlay({
   }
 
   function handleImageRotateSourceError() {
+    if (imageRotateJob) logEditFailure('rotate', new Error('Could not load image'), imageRotateJob.file.path)
     showImageRotateError('Could not load image')
     setImageRotateJob(null)
   }
