@@ -309,6 +309,8 @@ function VideoPreview({ src, loop, zoom, pan, mediaRef, trimming, trimBar, rotat
             trimming ? styles.previewVideoTrimming : '',
             rotatePreviewDegrees != null ? styles.previewVideoRotating : '',
           ].filter(Boolean).join(' ')}
+          // CORS mode keeps the frame exportable from a canvas (snapshots).
+          crossOrigin="anonymous"
           src={src}
           controls={!trimming}
           autoPlay
@@ -1635,6 +1637,7 @@ export default function QuickLookOverlay({
           renderMedia={(mediaStyle) => (
             <img
               ref={cropImgRef}
+              crossOrigin="anonymous"
               src={cropSrc}
               alt=""
               className={styles.cropImage}
@@ -1910,6 +1913,7 @@ export default function QuickLookOverlay({
         {imageRotateJob && (
           <img
             ref={imageRotateSourceImgRef}
+            crossOrigin="anonymous"
             src={imageRotateJob.src}
             alt=""
             draggable={false}

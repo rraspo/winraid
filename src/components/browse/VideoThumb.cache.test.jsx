@@ -127,6 +127,14 @@ describe('VideoThumb — cheap first, decode only when worth it', () => {
     expect(container.querySelector('video')).not.toBeNull()
   })
 
+  // nas-stream:// is cross-origin to the page: without CORS mode the canvas
+  // the still is drawn into is tainted and toBlob throws.
+  it('requests the decoder video anonymously so its frame can be exported', async () => {
+    const { container } = await mount()
+    await dwell()
+    expect(container.querySelector('video').getAttribute('crossorigin')).toBe('anonymous')
+  })
+
   it('captures the frame as WebP, caches it with the media facts, and removes the decoder', async () => {
     const onMetadata = vi.fn()
     const { container } = await mount({ onMetadata })
