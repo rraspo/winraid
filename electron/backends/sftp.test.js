@@ -13,6 +13,7 @@ const state = vi.hoisted(() => ({
   statImpl:  null, // (remotePath) => stats, or throws to simulate "not found"
   mkdirImpl: null, // (remotePath) => undefined, or throws to simulate an error
   fastPut:   null, // vi.fn per test, records upload attempts
+  ended:     0,    // how many SSH connections were closed
 }))
 
 // The SSH layer pins host keys, and the pin store reads the app
@@ -48,7 +49,7 @@ vi.mock('ssh2', async () => {
         fastPut: (...args) => state.fastPut(...args),
       })
     }
-    end() {}
+    end() { state.ended++ }
   }
   return { Client }
 })
@@ -146,5 +147,29 @@ describe('SFTP fastPut progress forwarding', () => {
     await createSftpBackend(CFG).transfer(job, onProgress)
 
     expect(onProgress).toHaveBeenCalledWith(2048, 8192)
+  })
+})
+
+describe('SFTP transfer — interruption', () => {
+  beforeEach(() => {
+    state.statCalls = []
+    state.statImpl  = () => { throw new Error('No such file') }
+    state.mkdirImpl = () => {}
+    state.ended     = 0
+  })
+
+  it('closes the connection and rejects with ABORT_ERR when the signal aborts mid-upload', async () => {
+    let uploadStarted
+    const started = new Promise((resolve) => { uploadStarted = resolve })
+    state.fastPut = vi.fn(() => uploadStarted())   // never calls back, like a dead link
+    const controller = new AbortController()
+
+    const result = createSftpBackend(CFG).transfer(
+      { srcPath: 'C:\\a.mkv', filename: 'a.mkv', relPath: 'a.mkv' }, () => {}, { signal: controller.signal })
+    await started
+    controller.abort()
+
+    await expect(result).rejects.toMatchObject({ code: 'ABORT_ERR' })
+    expect(state.ended).toBeGreaterThan(0)
   })
 })

@@ -3994,10 +3994,14 @@ app.whenReady().then(async () => {
 
   // After the system wakes from sleep the GPU compositor can go stale,
   // leaving the window black. invalidate() forces a repaint without a full reload.
-  powerMonitor.on('resume', () => {
+  powerMonitor.on('resume', async () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.invalidate()
     }
+    // Sleep kills the connection an upload was using without anything noticing;
+    // restart it at once rather than wait for keepalives to time it out.
+    const { interruptTransfer } = await import('./worker.js')
+    interruptTransfer('system resumed from sleep')
   })
 
   // Auto-start watchers for all configured connections that have a local folder
