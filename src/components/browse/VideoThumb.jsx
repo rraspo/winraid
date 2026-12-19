@@ -192,6 +192,8 @@ const VideoThumb = memo(function VideoThumb({ url, connectionId, remotePath, mod
         : <span className={styles.placeholder}>{placeholder}</span>}
       {decoding && (
         <video
+          // CORS mode keeps the frame exportable from the capture canvas.
+          crossOrigin="anonymous"
           src={url}
           preload="metadata"
           muted

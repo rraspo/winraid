@@ -47,6 +47,10 @@ export async function getConnConfig(cfg, { readyTimeout = 10_000, password } = {
     username:     cfg.username,
     password:     (password ?? cfg.password)?.trim() || undefined,
     readyTimeout,
+    // Without keepalives a connection killed under us (the PC sleeping, the
+    // network dropping) is never noticed and a transfer waits on it forever.
+    keepaliveInterval: 10_000,
+    keepaliveCountMax: 3,
   }
 
   if (cfg.keyPath) {

@@ -175,14 +175,16 @@ describe('PlayOverlay wall autoplay', () => {
     await mount()
     emit([video('/photos/clip.mp4')])
     act(() => setInView(tile('clip.mp4'), true))
-    const before = tile('clip.mp4').style.height
+    // Justified rows keep the row height and give the tile the width its
+    // shape needs: a 16:9 guess narrows to a square.
+    const before = tile('clip.mp4').style.width
     const player = tile('clip.mp4').querySelector('video')
     Object.defineProperty(player, 'videoWidth',  { value: 600, configurable: true })
     Object.defineProperty(player, 'videoHeight', { value: 600, configurable: true })
     fireEvent(player, new window.Event('loadedmetadata'))
-    const after = tile('clip.mp4').style.height
+    const after = tile('clip.mp4').style.width
     expect(after).not.toBe(before)
-    expect(after).toBe(tile('clip.mp4').style.width)
+    expect(after).toBe(tile('clip.mp4').style.height)
   })
 
   it('remembers a video ratio after its player is dropped', async () => {
@@ -204,6 +206,18 @@ describe('PlayOverlay wall autoplay', () => {
     expect(tile('anim.gif').getAttribute('data-type')).toBe('image')
     expect(tile('anim.gif').querySelector('img').getAttribute('src')).toBe('nas-stream://c1/photos/anim.gif')
     expect(tile('still.jpg').querySelector('img').getAttribute('src')).toMatch(/\?thumb=1/)
+  })
+
+  it('a still image tile in view layers its full image over the thumbnail, and drops it when the viewer opens', async () => {
+    await mount()
+    emit([image('/photos/still.jpg')])
+    act(() => setInView(tile('still.jpg'), true))
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 200)) })
+    const stillTile = tile('still.jpg')
+    const full = stillTile.querySelector('img[data-full]')
+    expect(full.getAttribute('src')).toBe('nas-stream://c1/photos/still.jpg')
+    fireEvent.click(stillTile)
+    expect(stillTile.querySelector('img[data-full]')).toBeNull()
   })
 
   it('an upper-case .GIF is treated the same way', async () => {
@@ -234,5 +248,17 @@ describe('PlayOverlay wall autoplay', () => {
     fireEvent.keyDown(window, { key: 'Escape' })
     act(() => setInView(tile('a.mp4'), true))
     expect(tile('a.mp4').querySelector('video')).toBeTruthy()
+  })
+
+  it('pauses the viewer video when its Browse tab is hidden', async () => {
+    const { rerender } = await mount()
+    emit([video('/photos/a.mp4')])
+    fireEvent.click(tile('a.mp4'))
+    const viewerPlayer = screen.getByTestId('play-viewer').querySelector('video')
+    pauseSpy.mockClear()
+
+    rerender(<PlayOverlay {...defaultProps} playbackSuspended />)
+
+    expect(pauseSpy.mock.contexts).toContain(viewerPlayer)
   })
 })

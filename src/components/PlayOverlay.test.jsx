@@ -4,7 +4,7 @@ import PlayOverlay, { WALL_PAGE_SIZE } from './PlayOverlay'
 import { createWinraidMock } from '../__mocks__/winraid'
 import * as toast from '../services/toast'
 
-// Contract under test — the Play overlay is a scrollable masonry wall of
+// Contract under test — the Play overlay is a scrollable wall, in justified rows, of
 // every file the media scan finds, in queue order (shuffle or sequential),
 // paged from the pool. Clicking a tile opens that file in the Quick Look
 // viewer, which walks the same order and carries every editing tool Quick
@@ -275,7 +275,8 @@ describe('PlayOverlay wall', () => {
   it('shuffle mode promotes tiles through Math.random', async () => {
     setup({ shuffle: true })
     await mount()
-    const spy = vi.spyOn(Math, 'random').mockReturnValue(0.999)
+    // The first draw picks the opening tile (a.jpg); the rest promote the wall.
+    const spy = vi.spyOn(Math, 'random').mockReturnValueOnce(0).mockReturnValue(0.999)
     try {
       emit([image('/photos/a.jpg'), image('/photos/b.jpg'), image('/photos/c.jpg'), image('/photos/d.jpg')])
     } finally {

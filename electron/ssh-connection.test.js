@@ -91,6 +91,12 @@ describe('getConnConfig', () => {
     expect(config.readyTimeout).toBe(15_000)
   })
 
+  it('sends keepalives so a connection killed by sleep or a dropped network errors out instead of hanging', async () => {
+    const config = await getConnConfig({ host: 'h', username: 'u' })
+    expect(config.keepaliveInterval).toBe(10_000)
+    expect(config.keepaliveCountMax).toBe(3)
+  })
+
   it('honours a password override (used by the pool for decrypted passwords)', async () => {
     const config = await getConnConfig({ host: 'h', username: 'u', password: 'enc:xxx' }, { password: 'decrypted' })
     expect(config.password).toBe('decrypted')

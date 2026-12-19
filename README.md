@@ -57,6 +57,7 @@ External users are welcome. Issues and pull requests get triaged, and releases s
 ### Activity
 
 - Live view of active, pending, and failed transfers with per-connection filtering
+- Uploads cut off by sleep or a dropped connection start again on their own
 - Retry, cancel, remove, clear stale
 - **History** of every upload, move, copy, rename, delete, and download, kept across restarts until you clear it — click an entry to open where it landed, or the log line that explains a failure
 - Lifetime completed counter and NAS disk usage on the dashboard
@@ -87,14 +88,14 @@ External users are welcome. Issues and pull requests get triaged, and releases s
 - Full-screen image and video viewer; arrow keys step through the folder and continue past the current list
 - Folder breadcrumbs inside the viewer rescope what you are stepping through
 - Rotate images with one click; rotate videos losslessly
-- Trim videos with a draggable in/out range bar and playhead scrubbing; save in place or as a new file
+- Trim videos to the exact frame with a draggable in/out range bar, frame-by-frame steps, and playhead scrubbing; save in place or as a new file
 - Crop images and videos
 - Save a video snapshot as JPEG, PNG, or WebP
 - Local ffmpeg fallback with a cancelable download when the NAS has none
 
 ### Play wall
 
-- Masonry media wall of a folder; videos autoplay as they scroll into view, GIFs animate
+- Media wall of a folder in even, gap-free rows with a tile size slider; videos autoplay as they scroll into view, GIFs animate
 - Shuffle, recursive scan, fullscreen
 - Open any tile into Quick Look and keep browsing from there
 - Select tiles to move or delete them in place

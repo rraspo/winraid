@@ -5,6 +5,7 @@ import { createWinraidMock } from '../__mocks__/winraid'
 import BrowseView from './BrowseView'
 import * as remoteFS from '../services/remoteFS'
 import * as toast from '../services/toast'
+import { setInternalDrag, clearInternalDrag } from '../services/internalDrag'
 
 vi.mock('../components/PlayOverlay', () => ({
   default: ({ onClose, onMutated }) => (
@@ -66,6 +67,7 @@ beforeEach(() => {
 
 afterEach(() => {
   remoteFS.clearAll()
+  clearInternalDrag()
   toast.clearAll()
   delete window.winraid
   vi.restoreAllMocks()
@@ -251,6 +253,26 @@ describe('BrowseView', () => {
     expect(toast.getSnapshot().some((t) => /Moved readme\.txt/.test(t.msg))).toBe(true)
   })
 
+  it('counts the items of a multi-file drag move in the overlay as they go', async () => {
+    const pending = []
+    window.winraid.remote.move = vi.fn().mockImplementation(() => new Promise((resolve) => { pending.push(resolve) }))
+    render(<BrowseView onHistoryPush={() => {}} />)
+    await screen.findByText('Documents')
+    setInternalDrag({ connectionId: 'conn-1', entries: [
+      { name: 'a.jpg', type: 'file', entryPath: '/mnt/user/other/a.jpg' },
+      { name: 'b.jpg', type: 'file', entryPath: '/mnt/user/other/b.jpg' },
+      { name: 'c.jpg', type: 'file', entryPath: '/mnt/user/other/c.jpg' },
+    ] })
+    const dirRow = screen.getByText('Documents').closest('.row')
+    fireEvent.drop(dirRow, { dataTransfer: { types: ['application/x-winraid-internal'] } })
+    expect(await screen.findByText('Moving 1 of 3 · a.jpg')).toBeInTheDocument()
+    await act(async () => { pending[0]({ ok: true }) })
+    expect(screen.getByText('Moving 2 of 3 · b.jpg')).toBeInTheDocument()
+    await act(async () => { pending[1]({ ok: true }) })
+    await act(async () => { pending[2]({ ok: true }) })
+    expect(screen.queryByText(/Moving \d of 3/)).toBeNull()
+  })
+
   it('refetches directory listing on move error (rollback)', async () => {
     window.winraid.remote.move = vi.fn().mockResolvedValue({
       ok: false,
@@ -276,6 +298,31 @@ describe('BrowseView', () => {
       expect(toast.getSnapshot().some((t) => t.msg === 'Cross-device rename not supported')).toBe(true)
       expect(window.winraid.remote.list).toHaveBeenCalled()
     })
+  })
+
+  it('moves files dragged from another tab into the open folder when dropped on its empty area', async () => {
+    window.winraid.remote.move = vi.fn().mockResolvedValue({ ok: true })
+    render(<BrowseView onHistoryPush={() => {}} />)
+    await screen.findByText('Documents')
+    // The drag began in another tab, showing another folder.
+    setInternalDrag({ connectionId: 'conn-1', entries: [{ name: 'a.jpg', type: 'file', entryPath: '/mnt/user/other/a.jpg' }] })
+    const view = screen.getByTestId('browse-container')
+    const internal = { dataTransfer: { types: ['application/x-winraid-internal'], dropEffect: 'none' } }
+    expect(fireEvent.dragOver(view, internal)).toBe(false)
+    await act(async () => { fireEvent.drop(view, internal) })
+    expect(window.winraid.remote.move).toHaveBeenCalledWith('conn-1', '/mnt/user/other/a.jpg', '/mnt/user/data/a.jpg')
+  })
+
+  it('leaves files where they are when they are dropped back on the folder they came from', async () => {
+    window.winraid.remote.move = vi.fn().mockResolvedValue({ ok: true })
+    render(<BrowseView onHistoryPush={() => {}} />)
+    await screen.findByText('Documents')
+    setInternalDrag({ connectionId: 'conn-1', entries: [{ name: 'readme.txt', type: 'file', entryPath: '/mnt/user/data/readme.txt' }] })
+    const view = screen.getByTestId('browse-container')
+    const internal = { dataTransfer: { types: ['application/x-winraid-internal'], dropEffect: 'none' } }
+    expect(fireEvent.dragOver(view, internal)).toBe(true)
+    await act(async () => { fireEvent.drop(view, internal) })
+    expect(window.winraid.remote.move).not.toHaveBeenCalled()
   })
 
   // ── Selection / checkboxes ─────────────────────────────────────────────

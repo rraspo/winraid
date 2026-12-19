@@ -15,6 +15,47 @@
   padding: var(--space-4) var(--space-6);
 }
 
+/* Tile size: sits in the top bar at the height of its buttons. */
+.sizeControl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: var(--radius-md);
+  background: var(--surface2);
+  color: var(--text2);
+}
+
+.sizeSlider {
+  appearance: none;
+  width: 100px;
+  height: 16px;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.sizeSlider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--text3);
+}
+
+.sizeSlider::-webkit-slider-thumb {
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  margin-top: -4px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.sizeSlider:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
 .wallGrid {
   position: relative;
   width: 100%;
@@ -104,6 +145,35 @@
   width: 100%;
   height: 100%;
   object-fit: cover;
+}
+
+/* A still tile: the thumbnail, with the full image layered over it once
+   it has loaded. */
+.tileImageStack {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.tileImageFull {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+}
+
+.tileImageFull[data-loaded="true"] {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .tileImageFull {
+    transition: opacity 200ms ease;
+  }
 }
 
 .tileVideoAnchor {

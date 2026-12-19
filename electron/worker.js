@@ -8,8 +8,10 @@ import { shouldPruneEmptyDirs, deletesLocalAfterUpload } from './folder-mode.js'
 import { deleteLocalFile } from './local-delete.js'
 
 // Remote directory a job's file lands in (for the upload activity's nav target).
+// Same base the backends write to: a drag-and-drop job lands under the folder
+// it was dropped on, a watched file under the connection's remote root.
 function uploadDestDir(conn, job) {
-  const base = conn?.sftp?.remotePath ?? conn?.smb?.remotePath ?? ''
+  const base = job.remoteDest ?? conn?.sftp?.remotePath ?? conn?.smb?.remotePath ?? ''
   const full = `${base}/${job.relPath ?? job.filename}`.replace(/\/+/g, '/')
   return full.slice(0, full.lastIndexOf('/')) || '/'
 }
@@ -20,8 +22,34 @@ function uploadDestDir(conn, job) {
 let timer        = null   // setInterval handle
 let isProcessing = false  // mutex — prevents overlapping transfers
 let paused       = false  // when true, tick skips dequeuing (in-flight job still finishes)
+let inFlight     = null   // AbortController of the transfer running now
+let retryAt      = 0      // no dequeuing before this time, after a network failure
+let networkFailures = 0   // consecutive network failures, for the backoff
 
 const POLL_INTERVAL_MS = 800   // how often to check for new jobs when idle
+
+// A transfer the network cut off waits before the queue tries again: 5 s,
+// doubling up to a minute, so a NAS that is down is not dialled every tick.
+const RETRY_BASE_MS = 5_000
+const RETRY_MAX_MS  = 60_000
+
+// Errors that mean the connection went away, not that the job is wrong: the
+// PC slept, the network dropped, the NAS rebooted, or the transfer was
+// interrupted on purpose (see interruptTransfer).
+const NETWORK_CODES = new Set([
+  'ABORT_ERR', 'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'ETIMEDOUT', 'EPIPE',
+  'EHOSTUNREACH', 'EHOSTDOWN', 'ENETUNREACH', 'ENETDOWN', 'ENOTFOUND', 'EAI_AGAIN',
+])
+const NETWORK_MESSAGES = [
+  'Keepalive timeout', 'Timed out while waiting for handshake', 'No response from server',
+  'Not connected', 'Connection lost', 'Channel open failure',
+]
+
+export function isNetworkError(err) {
+  if (NETWORK_CODES.has(err?.code)) return true
+  const message = err?.message ?? ''
+  return NETWORK_MESSAGES.some((fragment) => message.includes(fragment))
+}
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -63,6 +91,19 @@ export function resumeWorker() {
   log('info', 'Transfer worker resumed.')
 }
 
+/**
+ * Abort the transfer in flight (it goes back in the queue) and retry without
+ * waiting out the backoff. Used after the PC wakes, when the connection the
+ * transfer was using is gone even if nothing has noticed yet.
+ */
+export function interruptTransfer(reason) {
+  retryAt = 0
+  networkFailures = 0
+  if (!inFlight) return
+  log('warn', `Interrupting the transfer in flight: ${reason}`)
+  inFlight.abort()
+}
+
 // ---------------------------------------------------------------------------
 // Internal poll tick
 // ---------------------------------------------------------------------------
@@ -71,6 +112,7 @@ async function tick() {
   // Skip if a transfer is already in flight
   if (isProcessing) return
   if (paused) return
+  if (Date.now() < retryAt) return
 
   const job = getNextPending()
   if (!job) return
@@ -111,8 +153,10 @@ async function processJob(job) {
     return
   }
 
+  inFlight = new AbortController()
   try {
     const result = await backend.transfer(job, makeProgressHandler(job), {
+      signal: inFlight.signal,
       // Delete-local connections must never skip past or overwrite a remote
       // file this job did not write — the local source is about to be destroyed.
       protectPreexisting: deletesLocalAfterUpload(conn),
@@ -132,6 +176,7 @@ async function processJob(job) {
       return
     }
 
+    networkFailures = 0
     markDone(job)
 
     // markDone already declined to overwrite a terminal ERROR status above,
@@ -182,10 +227,14 @@ async function processJob(job) {
       await removeEmptyDirs(conn.localFolder, job.srcPath)
     }
   } catch (err) {
+    if (isNetworkError(err)) {
+      requeueAfterNetworkFailure(job, err)
+      return
+    }
     const errorAt    = Date.now()
     const friendly   = friendlyError(err)
     const connName   = conn?.name ?? job.connectionId?.slice(0, 8) ?? '?'
-    const remoteBase = conn?.sftp?.remotePath ?? conn?.smb?.remotePath ?? '?'
+    const remoteBase = job.remoteDest ?? conn?.sftp?.remotePath ?? conn?.smb?.remotePath ?? '?'
     const remotePath = remoteBase !== '?'
       ? `${remoteBase}/${job.relPath ?? job.filename}`.replace(/\/+/g, '/')
       : '?'
@@ -193,7 +242,24 @@ async function processJob(job) {
     notify('Transfer failed', `${job.filename}: ${friendly}`)
     log('error', `Failed: ${job.filename} [${connName}] src=${job.srcPath} → ${remotePath} — ${err.message}`)
     pushActivity({ type: 'upload', level: 'error', connectionId: job.connectionId, title: failureTitle('upload'), detail: friendly, nav: null })
+  } finally {
+    inFlight = null
   }
+}
+
+// Puts the job back at PENDING (the next attempt resumes the same target path)
+// and holds the queue for a growing pause. An interrupt asked for on purpose
+// clears the pause itself, so it retries straight away.
+function requeueAfterNetworkFailure(job, err) {
+  const interrupted = err?.code === 'ABORT_ERR'
+  if (!interrupted) {
+    networkFailures += 1
+    retryAt = Date.now() + Math.min(RETRY_BASE_MS * 2 ** (networkFailures - 1), RETRY_MAX_MS)
+  }
+  updateJob(job.id, { status: STATUS.PENDING, progress: 0 })
+  sendToRenderer('queue:updated', { type: 'updated', job: { ...job, status: STATUS.PENDING, progress: 0 } })
+  const wait = interrupted ? 'now' : `in ${Math.round((retryAt - Date.now()) / 1000)} s`
+  log('warn', `Connection lost during ${job.filename}, will retry ${wait}: ${err.message}`)
 }
 
 // ---------------------------------------------------------------------------

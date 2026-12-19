@@ -28,65 +28,87 @@ export function createSftpBackend(cfg) {
  *   protectPreexisting?: boolean,  // delete-local connection: never skip past or overwrite a remote file this job didn't write
  *   renameDuplicates?: boolean,    // resolve name conflicts as "name (n).ext" instead of reporting them
  *   onUploadStart?: (targetRelPath: string) => void|Promise<void>,  // called with the final rel path before the first byte is written
+ *   signal?: AbortSignal,          // aborting closes the connection and rejects with code ABORT_ERR
  * }} [opts]
  * @returns {Promise<{ skipped?: true, conflict?: true, renamedTo?: string }>}
  */
 async function transfer(cfg, job, onProgress, opts = {}) {
+  const { signal } = opts
+  if (signal?.aborted) throw interruptedError()
   const { conn, sftp } = await connect(cfg)
 
+  // Closing the connection is what unblocks an upload stuck on a dead link;
+  // the race makes the transfer reject even if ssh2 never reports the close.
+  let onAbort
+  const aborted = new Promise((_resolve, reject) => {
+    onAbort = () => { try { conn.end() } catch { /* already closed */ } reject(interruptedError()) }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+  aborted.catch(() => {})
+
   try {
-    const remoteBase = job.remoteDest ?? cfg.remotePath
-    // A persisted targetRelPath means this job already began an upload there —
-    // whatever sits at that path is ours to resume, not a foreign duplicate.
-    const attempted = job.targetRelPath != null
-    let targetRel   = job.targetRelPath ?? job.relPath
-    let remotePath  = buildRemotePath(remoteBase, targetRel)
-
-    log('info', `SFTP checking remote: ${remotePath}`)
-    let remoteStat = null
-    try {
-      remoteStat = await sftpStat(sftp, remotePath)
-    } catch {
-      // Absent (or unreadable) remote — proceed with upload
-    }
-
-    if (remoteStat) {
-      if (attempted || !opts.protectPreexisting) {
-        // Skip only when the remote already holds a same-size copy. Existence
-        // alone is not proof of a completed transfer: a truncated leftover from
-        // an aborted run would otherwise count as done. Size equality is the
-        // integrity rule (no checksum — we own both ends and never partial-resume).
-        let localSize = null
-        try { localSize = (await stat(job.srcPath)).size } catch { /* upload() will surface ENOENT */ }
-        if (localSize !== null && remoteStat.size === localSize) {
-          log('info', `SFTP skip (already transferred): ${job.filename} → ${remotePath}`)
-          return { skipped: true }
-        }
-        log('info', `SFTP size mismatch, re-uploading: ${job.filename} (local ${localSize} vs remote ${remoteStat.size})`)
-      } else if (opts.renameDuplicates) {
-        // Fresh job on a delete-local connection: the remote file is not ours,
-        // regardless of size — land next to it under a free "name (n).ext".
-        targetRel = await findAvailableRelPath(targetRel, async (rel) => {
-          try { await sftpStat(sftp, buildRemotePath(remoteBase, rel)); return true } catch { return false }
-        })
-        remotePath = buildRemotePath(remoteBase, targetRel)
-        log('info', `SFTP duplicate name, uploading as: ${targetRel}`)
-      } else {
-        log('info', `SFTP duplicate name conflict (not uploading): ${job.filename} → ${remotePath}`)
-        return { conflict: true }
-      }
-    }
-
-    await opts.onUploadStart?.(targetRel)
-    const remoteDir = posix.dirname(remotePath)
-    await mkdirpRemote(sftp, remoteDir)
-    await upload(sftp, job.srcPath, remotePath, onProgress)
-
-    log('info', `SFTP transfer complete: ${job.filename} → ${remotePath}`)
-    return targetRel !== job.relPath ? { renamedTo: targetRel } : {}
+    if (signal?.aborted) onAbort()
+    return await Promise.race([aborted, uploadJob(cfg, job, onProgress, opts, sftp)])
   } finally {
+    signal?.removeEventListener('abort', onAbort)
     conn.end()
   }
+}
+
+function interruptedError() {
+  return Object.assign(new Error('Transfer interrupted'), { code: 'ABORT_ERR' })
+}
+
+async function uploadJob(cfg, job, onProgress, opts, sftp) {
+  const remoteBase = job.remoteDest ?? cfg.remotePath
+  // A persisted targetRelPath means this job already began an upload there —
+  // whatever sits at that path is ours to resume, not a foreign duplicate.
+  const attempted = job.targetRelPath != null
+  let targetRel   = job.targetRelPath ?? job.relPath
+  let remotePath  = buildRemotePath(remoteBase, targetRel)
+
+  log('info', `SFTP checking remote: ${remotePath}`)
+  let remoteStat = null
+  try {
+    remoteStat = await sftpStat(sftp, remotePath)
+  } catch {
+    // Absent (or unreadable) remote — proceed with upload
+  }
+
+  if (remoteStat) {
+    if (attempted || !opts.protectPreexisting) {
+      // Skip only when the remote already holds a same-size copy. Existence
+      // alone is not proof of a completed transfer: a truncated leftover from
+      // an aborted run would otherwise count as done. Size equality is the
+      // integrity rule (no checksum — we own both ends and never partial-resume).
+      let localSize = null
+      try { localSize = (await stat(job.srcPath)).size } catch { /* upload() will surface ENOENT */ }
+      if (localSize !== null && remoteStat.size === localSize) {
+        log('info', `SFTP skip (already transferred): ${job.filename} → ${remotePath}`)
+        return { skipped: true }
+      }
+      log('info', `SFTP size mismatch, re-uploading: ${job.filename} (local ${localSize} vs remote ${remoteStat.size})`)
+    } else if (opts.renameDuplicates) {
+      // Fresh job on a delete-local connection: the remote file is not ours,
+      // regardless of size — land next to it under a free "name (n).ext".
+      targetRel = await findAvailableRelPath(targetRel, async (rel) => {
+        try { await sftpStat(sftp, buildRemotePath(remoteBase, rel)); return true } catch { return false }
+      })
+      remotePath = buildRemotePath(remoteBase, targetRel)
+      log('info', `SFTP duplicate name, uploading as: ${targetRel}`)
+    } else {
+      log('info', `SFTP duplicate name conflict (not uploading): ${job.filename} → ${remotePath}`)
+      return { conflict: true }
+    }
+  }
+
+  await opts.onUploadStart?.(targetRel)
+  const remoteDir = posix.dirname(remotePath)
+  await mkdirpRemote(sftp, remoteDir)
+  await upload(sftp, job.srcPath, remotePath, onProgress)
+
+  log('info', `SFTP transfer complete: ${job.filename} → ${remotePath}`)
+  return targetRel !== job.relPath ? { renamedTo: targetRel } : {}
 }
 
 // ---------------------------------------------------------------------------
