@@ -36,7 +36,8 @@ describe('DashboardView Completed stat + Verify & clean', () => {
     window.winraid.queue.stats = vi.fn().mockResolvedValue({ lifetimeCompleted: 128 })
     render(<DashboardView connections={CONNECTIONS} watcherStatus={{}} />)
     await waitFor(() => expect(screen.getByRole('article', { name: 'Files synced' })).toBeInTheDocument())
-    expect(screen.getByText('128')).toBeInTheDocument()
+    // The count loads after the card is already on screen.
+    expect(await screen.findByText('128')).toBeInTheDocument()
   })
 
   it('renders a Verify & clean action', async () => {
