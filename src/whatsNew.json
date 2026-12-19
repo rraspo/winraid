@@ -1,40 +1,35 @@
 {
-  "version": "3.1.1",
+  "version": "3.2.0",
   "highlights": [
     {
-      "icon": "History",
-      "title": "Activity remembers",
-      "body": "Queue is now Activity, and it keeps a history of past transfers, so you can see what moved even after a restart."
+      "icon": "RefreshCw",
+      "title": "Uploads pick up again",
+      "body": "When your PC wakes from sleep or the connection drops, uploads restart on their own instead of hanging or failing."
     },
     {
-      "icon": "Download",
-      "title": "Downloads in the background",
-      "body": "Downloads run in the background with live progress and a Cancel button, so you can keep browsing while they finish."
+      "icon": "LayoutGrid",
+      "title": "A better Play wall",
+      "body": "Photos and videos now line up in even rows with no gaps, so wide videos get the room they need."
     },
     {
-      "icon": "PanelsTopLeft",
-      "title": "Tabs that work together",
-      "body": "Drag files from one tab onto another to move them, and middle-click any breadcrumb to open that folder in a new tab."
-    },
-    {
-      "icon": "ArrowDownWideNarrow",
-      "title": "Sort by size",
-      "body": "Sort any folder by size, largest or smallest first, to find what is taking up space."
-    },
-    {
-      "icon": "FileText",
-      "title": "PDFs in Quick Look",
-      "body": "PDFs get their own icon and a first-page thumbnail, and Quick Look opens them with fit-width and fit-page controls."
+      "icon": "SlidersHorizontal",
+      "title": "Choose your tile size",
+      "body": "A slider on the Play wall makes tiles larger or smaller, and images on screen load in full resolution."
     },
     {
       "icon": "Scissors",
-      "title": "Trim audio",
-      "body": "Cut audio files right in Quick Look, the same way you already trim videos."
+      "title": "Trim to the exact frame",
+      "body": "Step the trim handles one frame at a time, and the saved video starts and ends on the frames you see."
     },
     {
-      "icon": "Contrast",
-      "title": "Easier to read",
-      "body": "Text, icons and control outlines now meet contrast guidelines in both light and dark themes, and the tray flyout follows your saved appearance."
+      "icon": "Crop",
+      "title": "Easier video crop",
+      "body": "Cropping a video now works just like cropping an image, with the same aspect ratio choices."
+    },
+    {
+      "icon": "FolderInput",
+      "title": "See moves as they happen",
+      "body": "The status bar counts files as they move, including when you drop them on another tab."
     }
   ]
 }

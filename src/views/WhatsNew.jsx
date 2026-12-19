@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react'
 import { useAppearance } from '../hooks/useAppearance'
 import {
-  History, Download, PanelsTopLeft, ArrowDownWideNarrow, FileText, Scissors, Contrast,
+  RefreshCw, LayoutGrid, SlidersHorizontal, Scissors, Crop, FolderInput,
 } from 'lucide-react'
 import whatsNew from '../whatsNew.json'
 import iconSrc from '../../assets/winraid_icon_32x32.png'
@@ -10,7 +10,7 @@ import styles from './WhatsNew.module.css'
 
 // Highlights live in whatsNew.json so the release script can refuse to tag a
 // version they were not written for, and CI can reuse them as release notes.
-const ICONS = { History, Download, PanelsTopLeft, ArrowDownWideNarrow, FileText, Scissors, Contrast }
+const ICONS = { RefreshCw, LayoutGrid, SlidersHorizontal, Scissors, Crop, FolderInput }
 const HIGHLIGHTS = whatsNew.highlights.map((highlight) => ({ ...highlight, icon: ICONS[highlight.icon] }))
 
 export default function WhatsNew() {
