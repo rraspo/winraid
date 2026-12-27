@@ -1,0 +1,718 @@
+[
+  {
+    "path": "getVersion",
+    "kind": "invoke",
+    "channel": "app:version",
+    "command": "app_version"
+  },
+  {
+    "path": "window.minimize",
+    "kind": "invoke",
+    "channel": "window:minimize",
+    "command": "window_minimize"
+  },
+  {
+    "path": "window.toggleMaximize",
+    "kind": "invoke",
+    "channel": "window:toggle-maximize",
+    "command": "window_toggle_maximize"
+  },
+  {
+    "path": "window.close",
+    "kind": "invoke",
+    "channel": "window:close",
+    "command": "window_close"
+  },
+  {
+    "path": "window.isMaximized",
+    "kind": "invoke",
+    "channel": "window:is-maximized",
+    "command": "window_is_maximized"
+  },
+  {
+    "path": "window.onMaximizedChanged",
+    "kind": "on",
+    "channel": "window:maximized-changed"
+  },
+  {
+    "path": "getPathForFile",
+    "kind": "sync"
+  },
+  {
+    "path": "cache.thumbSize",
+    "kind": "invoke",
+    "channel": "cache:thumb-size",
+    "command": "cache_thumb_size"
+  },
+  {
+    "path": "cache.clearThumbs",
+    "kind": "invoke",
+    "channel": "cache:clear-thumbs",
+    "command": "cache_clear_thumbs"
+  },
+  {
+    "path": "cache.invalidateFile",
+    "kind": "invoke",
+    "channel": "cache:invalidate-file",
+    "command": "cache_invalidate_file"
+  },
+  {
+    "path": "cache.getVideoFrame",
+    "kind": "invoke",
+    "channel": "cache:video-frame-get",
+    "command": "cache_video_frame_get"
+  },
+  {
+    "path": "cache.saveVideoFrame",
+    "kind": "invoke",
+    "channel": "cache:video-frame-save",
+    "command": "cache_video_frame_save"
+  },
+  {
+    "path": "config.get",
+    "kind": "invoke",
+    "channel": "config:get",
+    "command": "config_get"
+  },
+  {
+    "path": "config.set",
+    "kind": "invoke",
+    "channel": "config:set",
+    "command": "config_set"
+  },
+  {
+    "path": "system.accentColor",
+    "kind": "invoke",
+    "channel": "system:accent-color",
+    "command": "system_accent_color"
+  },
+  {
+    "path": "system.onAccentColorChanged",
+    "kind": "on",
+    "channel": "system:accent-color-changed"
+  },
+  {
+    "path": "selectFolder",
+    "kind": "invoke",
+    "channel": "dialog:selectFolder",
+    "command": "dialog_select_folder"
+  },
+  {
+    "path": "selectDownloadPath",
+    "kind": "invoke",
+    "channel": "dialog:select-download-path",
+    "command": "dialog_select_download_path"
+  },
+  {
+    "path": "showImageContextMenu",
+    "kind": "invoke",
+    "channel": "image:context-menu",
+    "command": "image_context_menu"
+  },
+  {
+    "path": "url.fetch",
+    "kind": "invoke",
+    "channel": "url:fetch",
+    "command": "url_fetch"
+  },
+  {
+    "path": "watcher.start",
+    "kind": "invoke",
+    "channel": "watcher:start",
+    "command": "watcher_start"
+  },
+  {
+    "path": "watcher.stop",
+    "kind": "invoke",
+    "channel": "watcher:stop",
+    "command": "watcher_stop"
+  },
+  {
+    "path": "watcher.list",
+    "kind": "invoke",
+    "channel": "watcher:list",
+    "command": "watcher_list"
+  },
+  {
+    "path": "watcher.pauseAll",
+    "kind": "invoke",
+    "channel": "watcher:pause-all",
+    "command": "watcher_pause_all"
+  },
+  {
+    "path": "watcher.resumeAll",
+    "kind": "invoke",
+    "channel": "watcher:resume-all",
+    "command": "watcher_resume_all"
+  },
+  {
+    "path": "watcher.onStatus",
+    "kind": "on",
+    "channel": "watcher:status"
+  },
+  {
+    "path": "queue.list",
+    "kind": "invoke",
+    "channel": "queue:list",
+    "command": "queue_list"
+  },
+  {
+    "path": "queue.stats",
+    "kind": "invoke",
+    "channel": "queue:stats",
+    "command": "queue_stats"
+  },
+  {
+    "path": "queue.reduceCompleted",
+    "kind": "invoke",
+    "channel": "queue:reduce-completed",
+    "command": "queue_reduce_completed"
+  },
+  {
+    "path": "queue.retry",
+    "kind": "invoke",
+    "channel": "queue:retry",
+    "command": "queue_retry"
+  },
+  {
+    "path": "queue.remove",
+    "kind": "invoke",
+    "channel": "queue:remove",
+    "command": "queue_remove"
+  },
+  {
+    "path": "queue.clearDone",
+    "kind": "invoke",
+    "channel": "queue:clear-done",
+    "command": "queue_clear_done"
+  },
+  {
+    "path": "queue.clearStale",
+    "kind": "invoke",
+    "channel": "queue:clear-stale",
+    "command": "queue_clear_stale"
+  },
+  {
+    "path": "queue.enqueueBatch",
+    "kind": "invoke",
+    "channel": "queue:enqueue-batch",
+    "command": "queue_enqueue_batch"
+  },
+  {
+    "path": "queue.dropUpload",
+    "kind": "invoke",
+    "channel": "queue:drop-upload",
+    "command": "queue_drop_upload"
+  },
+  {
+    "path": "queue.cancel",
+    "kind": "invoke",
+    "channel": "queue:cancel",
+    "command": "queue_cancel"
+  },
+  {
+    "path": "queue.pause",
+    "kind": "invoke",
+    "channel": "queue:pause",
+    "command": "queue_pause"
+  },
+  {
+    "path": "queue.resume",
+    "kind": "invoke",
+    "channel": "queue:resume",
+    "command": "queue_resume"
+  },
+  {
+    "path": "queue.onUpdated",
+    "kind": "on",
+    "channel": "queue:updated"
+  },
+  {
+    "path": "queue.onProgress",
+    "kind": "on",
+    "channel": "transfer:progress"
+  },
+  {
+    "path": "log.getPath",
+    "kind": "invoke",
+    "channel": "log:get-path",
+    "command": "log_get_path"
+  },
+  {
+    "path": "log.tail",
+    "kind": "invoke",
+    "channel": "log:tail",
+    "command": "log_tail"
+  },
+  {
+    "path": "log.reveal",
+    "kind": "invoke",
+    "channel": "log:reveal",
+    "command": "log_reveal"
+  },
+  {
+    "path": "log.clear",
+    "kind": "invoke",
+    "channel": "log:clear",
+    "command": "log_clear"
+  },
+  {
+    "path": "log.write",
+    "kind": "invoke",
+    "channel": "log:write",
+    "command": "log_write"
+  },
+  {
+    "path": "log.onEntry",
+    "kind": "on",
+    "channel": "log:entry"
+  },
+  {
+    "path": "activity.tail",
+    "kind": "invoke",
+    "channel": "activity:tail",
+    "command": "activity_tail"
+  },
+  {
+    "path": "activity.onEntry",
+    "kind": "on",
+    "channel": "activity:entry"
+  },
+  {
+    "path": "activity.clear",
+    "kind": "invoke",
+    "channel": "activity:clear",
+    "command": "activity_clear"
+  },
+  {
+    "path": "activity.reveal",
+    "kind": "invoke",
+    "channel": "activity:reveal",
+    "command": "activity_reveal"
+  },
+  {
+    "path": "ssh.test",
+    "kind": "invoke",
+    "channel": "ssh:test",
+    "command": "ssh_test"
+  },
+  {
+    "path": "ssh.forgetHostKey",
+    "kind": "invoke",
+    "channel": "ssh:forget-host-key",
+    "command": "ssh_forget_host_key"
+  },
+  {
+    "path": "ssh.scanConfigs",
+    "kind": "invoke",
+    "channel": "ssh:scan-configs",
+    "command": "ssh_scan_configs"
+  },
+  {
+    "path": "ssh.listDir",
+    "kind": "invoke",
+    "channel": "ssh:list-dir",
+    "command": "ssh_list_dir"
+  },
+  {
+    "path": "ssh.mkdir",
+    "kind": "invoke",
+    "channel": "ssh:mkdir",
+    "command": "ssh_mkdir"
+  },
+  {
+    "path": "backup.run",
+    "kind": "invoke",
+    "channel": "backup:run",
+    "command": "backup_run"
+  },
+  {
+    "path": "backup.cancel",
+    "kind": "invoke",
+    "channel": "backup:cancel",
+    "command": "backup_cancel"
+  },
+  {
+    "path": "backup.onProgress",
+    "kind": "on",
+    "channel": "backup:progress"
+  },
+  {
+    "path": "update.check",
+    "kind": "invoke",
+    "channel": "update:check",
+    "command": "update_check"
+  },
+  {
+    "path": "update.install",
+    "kind": "invoke",
+    "channel": "update:install",
+    "command": "update_install"
+  },
+  {
+    "path": "update.onStatus",
+    "kind": "on",
+    "channel": "update:status"
+  },
+  {
+    "path": "whatsNew.open",
+    "kind": "invoke",
+    "channel": "whatsnew:open",
+    "command": "whatsnew_open"
+  },
+  {
+    "path": "whatsNew.close",
+    "kind": "invoke",
+    "channel": "whatsnew:close",
+    "command": "whatsnew_close"
+  },
+  {
+    "path": "tray.openFlyout",
+    "kind": "invoke",
+    "channel": "tray:open-flyout",
+    "command": "tray_open_flyout"
+  },
+  {
+    "path": "tray.showMain",
+    "kind": "invoke",
+    "channel": "tray:show-main",
+    "command": "tray_show_main"
+  },
+  {
+    "path": "tray.quit",
+    "kind": "invoke",
+    "channel": "tray:quit",
+    "command": "tray_quit"
+  },
+  {
+    "path": "tray.openConnection",
+    "kind": "invoke",
+    "channel": "tray:open-connection",
+    "command": "tray_open_connection"
+  },
+  {
+    "path": "tray.onOpened",
+    "kind": "on",
+    "channel": "tray:opened"
+  },
+  {
+    "path": "tray.onOpenConnection",
+    "kind": "on",
+    "channel": "tray:open-connection"
+  },
+  {
+    "path": "clipboard.set",
+    "kind": "invoke",
+    "channel": "clipboard:set",
+    "command": "clipboard_set"
+  },
+  {
+    "path": "clipboard.get",
+    "kind": "invoke",
+    "channel": "clipboard:get",
+    "command": "clipboard_get"
+  },
+  {
+    "path": "clipboard.clear",
+    "kind": "invoke",
+    "channel": "clipboard:clear",
+    "command": "clipboard_clear"
+  },
+  {
+    "path": "local.clearFolder",
+    "kind": "invoke",
+    "channel": "local:clear-folder",
+    "command": "local_clear_folder"
+  },
+  {
+    "path": "local.exists",
+    "kind": "invoke",
+    "channel": "local:exists",
+    "command": "local_exists"
+  },
+  {
+    "path": "local.stat",
+    "kind": "invoke",
+    "channel": "local:stat",
+    "command": "local_stat"
+  },
+  {
+    "path": "local.reveal",
+    "kind": "invoke",
+    "channel": "local:reveal",
+    "command": "local_reveal"
+  },
+  {
+    "path": "downloads.start",
+    "kind": "invoke",
+    "channel": "downloads:start",
+    "command": "downloads_start"
+  },
+  {
+    "path": "downloads.cancel",
+    "kind": "invoke",
+    "channel": "downloads:cancel",
+    "command": "downloads_cancel"
+  },
+  {
+    "path": "downloads.dismiss",
+    "kind": "invoke",
+    "channel": "downloads:dismiss",
+    "command": "downloads_dismiss"
+  },
+  {
+    "path": "downloads.list",
+    "kind": "invoke",
+    "channel": "downloads:list",
+    "command": "downloads_list"
+  },
+  {
+    "path": "downloads.onUpdate",
+    "kind": "on",
+    "channel": "downloads:update"
+  },
+  {
+    "path": "remote.list",
+    "kind": "invoke",
+    "channel": "remote:list",
+    "command": "remote_list"
+  },
+  {
+    "path": "remote.tree",
+    "kind": "invoke",
+    "channel": "remote:tree",
+    "command": "remote_tree"
+  },
+  {
+    "path": "remote.checkout",
+    "kind": "invoke",
+    "channel": "remote:checkout",
+    "command": "remote_checkout"
+  },
+  {
+    "path": "remote.readFile",
+    "kind": "invoke",
+    "channel": "remote:read-file",
+    "command": "remote_read_file"
+  },
+  {
+    "path": "remote.writeFile",
+    "kind": "invoke",
+    "channel": "remote:write-file",
+    "command": "remote_write_file"
+  },
+  {
+    "path": "remote.writeFileBinary",
+    "kind": "invoke",
+    "channel": "remote:write-file-binary",
+    "command": "remote_write_file_binary"
+  },
+  {
+    "path": "remote.delete",
+    "kind": "invoke",
+    "channel": "remote:delete",
+    "command": "remote_delete"
+  },
+  {
+    "path": "remote.trashCheck",
+    "kind": "invoke",
+    "channel": "remote:trashCheck",
+    "command": "remote_trash_check"
+  },
+  {
+    "path": "remote.trashList",
+    "kind": "invoke",
+    "channel": "remote:trashList",
+    "command": "remote_trash_list"
+  },
+  {
+    "path": "remote.trashRestore",
+    "kind": "invoke",
+    "channel": "remote:trashRestore",
+    "command": "remote_trash_restore"
+  },
+  {
+    "path": "remote.trashPurge",
+    "kind": "invoke",
+    "channel": "remote:trashPurge",
+    "command": "remote_trash_purge"
+  },
+  {
+    "path": "remote.move",
+    "kind": "invoke",
+    "channel": "remote:move",
+    "command": "remote_move"
+  },
+  {
+    "path": "remote.copy",
+    "kind": "invoke",
+    "channel": "remote:copy",
+    "command": "remote_copy"
+  },
+  {
+    "path": "remote.execCapable",
+    "kind": "invoke",
+    "channel": "remote:exec-capable",
+    "command": "remote_exec_capable"
+  },
+  {
+    "path": "remote.mkdir",
+    "kind": "invoke",
+    "channel": "remote:mkdir",
+    "command": "remote_mkdir"
+  },
+  {
+    "path": "remote.verifyClean",
+    "kind": "invoke",
+    "channel": "remote:verify-clean",
+    "command": "remote_verify_clean"
+  },
+  {
+    "path": "remote.verifyDelete",
+    "kind": "invoke",
+    "channel": "remote:verify-delete",
+    "command": "remote_verify_delete"
+  },
+  {
+    "path": "remote.diskUsage",
+    "kind": "invoke",
+    "channel": "remote:disk-usage",
+    "command": "remote_disk_usage"
+  },
+  {
+    "path": "remote.entryInfo",
+    "kind": "invoke",
+    "channel": "remote:entry-info",
+    "command": "remote_entry_info"
+  },
+  {
+    "path": "remote.sizeScan",
+    "kind": "invoke",
+    "channel": "remote:size-scan",
+    "command": "remote_size_scan"
+  },
+  {
+    "path": "remote.sizeCancel",
+    "kind": "invoke",
+    "channel": "remote:size-cancel",
+    "command": "remote_size_cancel"
+  },
+  {
+    "path": "remote.sizeScanSubtree",
+    "kind": "invoke",
+    "channel": "remote:size-scan-subtree",
+    "command": "remote_size_scan_subtree"
+  },
+  {
+    "path": "remote.onSizeProgress",
+    "kind": "on",
+    "channel": "size:progress"
+  },
+  {
+    "path": "remote.onSizeLevel",
+    "kind": "on",
+    "channel": "size:level"
+  },
+  {
+    "path": "remote.onSizeDone",
+    "kind": "on",
+    "channel": "size:done"
+  },
+  {
+    "path": "remote.onSizeError",
+    "kind": "on",
+    "channel": "size:error"
+  },
+  {
+    "path": "remote.sizeLoadCache",
+    "kind": "invoke",
+    "channel": "size:load-cache",
+    "command": "size_load_cache"
+  },
+  {
+    "path": "remote.sizeSaveCache",
+    "kind": "invoke",
+    "channel": "size:save-cache",
+    "command": "size_save_cache"
+  },
+  {
+    "path": "remote.mediaScan",
+    "kind": "invoke",
+    "channel": "remote:media-scan",
+    "command": "remote_media_scan"
+  },
+  {
+    "path": "remote.mediaCancel",
+    "kind": "invoke",
+    "channel": "remote:media-cancel",
+    "command": "remote_media_cancel"
+  },
+  {
+    "path": "remote.onMediaFound",
+    "kind": "on",
+    "channel": "media:found"
+  },
+  {
+    "path": "remote.onMediaDone",
+    "kind": "on",
+    "channel": "media:done"
+  },
+  {
+    "path": "remote.onMediaError",
+    "kind": "on",
+    "channel": "media:error"
+  },
+  {
+    "path": "remote.trimVideo",
+    "kind": "invoke",
+    "channel": "remote:trim-video",
+    "command": "remote_trim_video"
+  },
+  {
+    "path": "remote.videoFrameRate",
+    "kind": "invoke",
+    "channel": "remote:video-frame-rate",
+    "command": "remote_video_frame_rate"
+  },
+  {
+    "path": "remote.rotateVideo",
+    "kind": "invoke",
+    "channel": "remote:rotate-video",
+    "command": "remote_rotate_video"
+  },
+  {
+    "path": "remote.cropVideo",
+    "kind": "invoke",
+    "channel": "remote:crop-video",
+    "command": "remote_crop_video"
+  },
+  {
+    "path": "remote.trimCapability",
+    "kind": "invoke",
+    "channel": "trim:capability",
+    "command": "trim_capability"
+  },
+  {
+    "path": "remote.downloadFfmpeg",
+    "kind": "invoke",
+    "channel": "trim:download-ffmpeg",
+    "command": "trim_download_ffmpeg"
+  },
+  {
+    "path": "remote.cancelFfmpegDownload",
+    "kind": "invoke",
+    "channel": "trim:cancel-ffmpeg-download",
+    "command": "trim_cancel_ffmpeg_download"
+  },
+  {
+    "path": "remote.onFfmpegDownloadProgress",
+    "kind": "on",
+    "channel": "trim:download-progress"
+  },
+  {
+    "path": "remote.locateFfmpeg",
+    "kind": "invoke",
+    "channel": "trim:locate-ffmpeg",
+    "command": "trim_locate_ffmpeg"
+  }
+]

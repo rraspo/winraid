@@ -11,8 +11,19 @@ import './styles/global.css'
 const isWhatsNew = window.location.hash === '#whatsnew'
 const isTray = window.location.hash === '#tray'
 
-ReactDOM.createRoot(document.getElementById('root')).render(
-  <React.StrictMode>
-    {isWhatsNew ? <WhatsNew /> : isTray ? <TrayFlyout /> : <App />}
-  </React.StrictMode>
-)
+async function boot() {
+  // Under Tauri there is no preload script: install the window.winraid shim
+  // before anything renders. Electron already has it, so nothing loads there.
+  if (window.__TAURI_INTERNALS__) {
+    const { installTauriApi } = await import('./platform/tauriApi')
+    await installTauriApi()
+  }
+
+  ReactDOM.createRoot(document.getElementById('root')).render(
+    <React.StrictMode>
+      {isWhatsNew ? <WhatsNew /> : isTray ? <TrayFlyout /> : <App />}
+    </React.StrictMode>
+  )
+}
+
+boot()

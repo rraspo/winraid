@@ -35,9 +35,9 @@ export default function TitleBar() {
 
   return (
     <header className={styles.bar}>
-      <div className={styles.dragRegion} onDoubleClick={toggleMaximize}>
-        <img src={iconSrc} className={styles.icon} alt="" />
-        <span className={styles.title}>WinRaid</span>
+      <div className={styles.dragRegion} data-tauri-drag-region onDoubleClick={toggleMaximize}>
+        <img src={iconSrc} className={styles.icon} alt="" data-tauri-drag-region />
+        <span className={styles.title} data-tauri-drag-region>WinRaid</span>
       </div>
       <div className={styles.controls}>
         <button

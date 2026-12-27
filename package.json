@@ -28,7 +28,12 @@
     "release": "node scripts/release.js",
     "tag": "node scripts/tag.js",
     "version:show": "node scripts/version.js",
-    "clean": "node scripts/clean.js"
+    "clean": "node scripts/clean.js",
+    "tauri:manifest": "node scripts/gen-tauri-api.js",
+    "renderer:tauri:dev": "vite --config vite.tauri.config.js",
+    "renderer:tauri:build": "vite build --config vite.tauri.config.js",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build"
   },
   "dependencies": {
     "chokidar": "^4.0.3",
@@ -43,6 +48,8 @@
     "@fontsource/inter": "^5.1.0",
     "@tanstack/react-table": "^8.20.6",
     "@tanstack/react-virtual": "^3.11.0",
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/cli": "^2.13.1",
     "@testing-library/jest-dom": "^6.9.1",
     "@testing-library/react": "^16.3.2",
     "@testing-library/user-event": "^14.6.1",

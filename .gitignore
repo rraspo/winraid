@@ -86,3 +86,7 @@ coverage/
 
 # ---- Renderer preview harness screenshots ------------------------------------
 screenshots/
+
+# ---- Tauri shell ------------------------------------------------------------
+src-tauri/target/
+src-tauri/gen/
