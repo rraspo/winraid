@@ -31,12 +31,8 @@
     "clean": "node scripts/clean.js"
   },
   "dependencies": {
-    "@visx/hierarchy": "^3.12.0",
-    "@visx/shape": "^3.12.0",
     "chokidar": "^4.0.3",
     "electron-updater": "^6.3.9",
-    "pdfjs-dist": "^6.5.438",
-    "react-image-crop": "^11.0.10",
     "ssh2": "^1.16.0"
   },
   "devDependencies": {
@@ -51,6 +47,8 @@
     "@testing-library/react": "^16.3.2",
     "@testing-library/user-event": "^14.6.1",
     "@uiw/react-codemirror": "^4.23.7",
+    "@visx/hierarchy": "^3.12.0",
+    "@visx/shape": "^3.12.0",
     "@vitejs/plugin-react": "^4.3.4",
     "@vitest/coverage-v8": "^4.1.12",
     "electron": "^45.6.1",
@@ -62,9 +60,11 @@
     "globals": "^17.4.0",
     "happy-dom": "^21.0.4",
     "lucide-react": "^0.474.0",
+    "pdfjs-dist": "^6.5.438",
     "playwright": "^1.63.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
+    "react-image-crop": "^11.1.2",
     "vite": "^6.4.6",
     "vitest": "^4.1.12"
   },
