@@ -1,6 +1,7 @@
 mod commands;
 pub mod config;
 pub mod desktop;
+pub mod remote;
 pub mod shell;
 
 use tauri::{Manager, RunEvent};

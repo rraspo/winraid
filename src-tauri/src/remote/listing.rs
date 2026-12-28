@@ -1,0 +1,189 @@
+//! Listing one remote folder: the one-process `find -printf` listing, its
+//! `sftp.readdir` fallback, the browser's ordering, and a paged form for
+//! folders with tens of thousands of entries. Mirrors `electron/remote-list.js`
+//! and the `remote:list` handler.
+
+use std::cmp::Ordering;
+use std::ops::ControlFlow;
+
+use serde::Serialize;
+
+use super::shell_quote::ShellQuoteError;
+use super::{DirItem, RemoteError, RemoteSession};
+
+/// `"dir"` or `"file"`; symlinks and every other type list as files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EntryType {
+    Dir,
+    File,
+}
+
+/// The attributes the widened listing carries beyond type/size/mtime/name.
+/// Each is null (never `""`, never a number standing in for a name) when the
+/// source cannot supply it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EntryAttrs {
+    /// Permission bits as an octal string (`"644"`).
+    pub mode: Option<String>,
+    pub owner: Option<String>,
+    pub group: Option<String>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    /// A symlink's target; null for anything that is not a link.
+    pub target: Option<String>,
+}
+
+/// One listed entry: `{ name, type, size, modified }` plus, when the source
+/// carried them, the [`EntryAttrs`] keys flattened in. `modified` is
+/// milliseconds since the epoch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RemoteEntry {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub entry_type: EntryType,
+    pub size: u64,
+    pub modified: i64,
+    #[serde(flatten)]
+    pub attrs: Option<EntryAttrs>,
+}
+
+/// The one-process listing command (`listCommand`):
+///
+/// `find -L <quoted path> -mindepth 1 -maxdepth 1 -not -name '.*' -not -name '@eaDir'
+/// -not -name '#recycle' -not -name '.@__thumb' -printf
+/// '%y\t%s\t%T@\t%f\t%m\t%u\t%g\t%U\t%G\t%l\n'`
+///
+/// with the path quoted by [`crate::remote::shell_quote::sh_quote`]. No
+/// per-file shell loop, `stat` or `basename`. Unlike the JS (which only
+/// escaped quotes), a path with control characters is refused here; the
+/// listing then goes straight to the readdir fallback.
+pub fn list_command(remote_path: &str) -> Result<String, ShellQuoteError> {
+    let _ = remote_path;
+    unimplemented!()
+}
+
+/// Parses `find -printf` output (`parseListOutput`). Per line, tab-separated:
+/// type, size, mtime (fractional seconds), name, then optionally mode, owner,
+/// group, uid, gid, target.
+///
+/// - Empty lines, lines with fewer than four columns, a blank type, and a
+///   blank or `.` name are skipped.
+/// - Type `d` is a dir; anything else a file. Size parses as an integer (0
+///   when it does not); `modified` is `round(mtime * 1000)` (0 when it does
+///   not parse).
+/// - A four-column line yields `attrs: None`. A longer line yields
+///   `Some(EntryAttrs)`, each blank column null and uid/gid null when not
+///   integers.
+/// - Names keep spaces and everything else between the tabs.
+pub fn parse_list_output(stdout: &str) -> Vec<RemoteEntry> {
+    let _ = stdout;
+    unimplemented!()
+}
+
+/// Maps an `sftp.readdir` listing into entries (`readdirEntries`).
+///
+/// The app's trash (`.winraid-trash`) is dropped by name. Type is dir when the
+/// mode's type bits are `S_IFDIR`, file otherwise; size and mtime default to
+/// 0 (`modified` = mtime * 1000). `attrs` is always `Some`: `mode` is
+/// `(mode & 0o7777)` in octal (`"0"` when absent), uid/gid as reported (null
+/// when absent), and owner, group and target always null, since readdir
+/// cannot resolve names or read links.
+pub fn readdir_entries(items: &[DirItem]) -> Vec<RemoteEntry> {
+    let _ = items;
+    unimplemented!()
+}
+
+/// The browser's name order, standing in for `a.name.localeCompare(b.name)`:
+/// case-insensitive (Unicode lowercase), with the lowercase spelling first
+/// when two names differ only in case (`a` < `A` < `b`), and digits compared
+/// as text, not numbers (`file10` < `file2`).
+pub fn compare_names(left: &str, right: &str) -> Ordering {
+    let _ = (left, right);
+    unimplemented!()
+}
+
+/// What `remote:list` hands the renderer (the handler's `sortEntries`):
+/// dot-names dropped, directories first, then [`compare_names`].
+pub fn sort_for_browser(entries: Vec<RemoteEntry>) -> Vec<RemoteEntry> {
+    let _ = entries;
+    unimplemented!()
+}
+
+/// A full listing and what it learned about the connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListOutcome {
+    /// Sorted for the browser ([`sort_for_browser`]).
+    pub entries: Vec<RemoteEntry>,
+    /// Whether the exec channel opened: `Some(true)` when the find command
+    /// ran (whatever its exit code), `Some(false)` when the channel was
+    /// refused or lost, `None` when the connection has no exec at all or the
+    /// command was never attempted. Cached by the pool for
+    /// `remote:exec-capable`.
+    pub exec_capable: Option<bool>,
+}
+
+/// Lists one remote folder (`remote:list`).
+///
+/// `remote_path` failing `validate_remote_path` is `Refused("Invalid remote
+/// path")` with no session call. Then [`list_command`] runs over exec; exit 0
+/// with non-blank stdout is parsed with [`parse_list_output`]. Any other
+/// outcome (non-zero exit, blank output, no exec, refused channel, an
+/// unquotable path) falls back to `read_dir` and [`readdir_entries`]; a
+/// readdir failure fails the listing with its message.
+pub async fn list_directory<S: RemoteSession>(session: &S, remote_path: &str) -> Result<ListOutcome, RemoteError> {
+    let _ = (session, remote_path);
+    unimplemented!()
+}
+
+/// One page of a paged listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListPage {
+    /// 0 for the first page.
+    pub index: usize,
+    /// At most the page size, in server order (not sorted), dot-names and the
+    /// trash already dropped.
+    pub entries: Vec<RemoteEntry>,
+}
+
+/// How a paged listing ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PagedListSummary {
+    /// Entries delivered across all pages.
+    pub total: usize,
+    /// As [`ListOutcome::exec_capable`].
+    pub exec_capable: Option<bool>,
+    /// True when `on_page` returned `Break` and the listing stopped early.
+    pub stopped: bool,
+    /// True when find exited non-zero after it had already delivered
+    /// entries: what arrived is kept, no fallback runs and no page repeats.
+    pub partial: bool,
+}
+
+/// Page callback of [`list_directory_paged`]; `Break` stops the listing.
+pub type PageFn<'a> = &'a mut (dyn FnMut(ListPage) -> ControlFlow<()> + Send);
+
+/// Lists one remote folder page by page, so a folder of tens of thousands of
+/// entries reaches the renderer without the whole listing being built first.
+///
+/// Same path check and the same find-then-readdir choice as
+/// [`list_directory`], but streamed: find's stdout is parsed line by line as
+/// it arrives ([`RemoteSession::exec_streamed`]) and readdir is read one batch
+/// at a time ([`RemoteSession::read_dir_batched`]). A page is handed to
+/// `on_page` as soon as `page_size` entries are ready (the last page may be
+/// shorter; an empty folder delivers no page), so no more than one page plus
+/// one session chunk or batch is ever held. When `on_page` returns `Break`
+/// the session stream is closed at once and nothing more is pulled.
+///
+/// Find exiting non-zero before delivering any entry falls back to readdir;
+/// after delivering some it ends with `partial: true`. `page_size` 0 is
+/// treated as 1.
+pub async fn list_directory_paged<S: RemoteSession>(
+    session: &S,
+    remote_path: &str,
+    page_size: usize,
+    on_page: PageFn<'_>,
+) -> Result<PagedListSummary, RemoteError> {
+    let _ = (session, remote_path, page_size, on_page);
+    unimplemented!()
+}
