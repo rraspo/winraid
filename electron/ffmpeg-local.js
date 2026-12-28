@@ -5,8 +5,9 @@
 
 import { spawn } from 'child_process'
 import { createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'fs'
+import { createHash } from 'crypto'
 import { join } from 'path'
-import { parseFfmpegProbe, FFMPEG_WIN64_CANDIDATES } from './video-trim.js'
+import { parseFfmpegProbe, FFMPEG_WIN64_CANDIDATES, FFMPEG_WIN64_SHA256 } from './video-trim.js'
 
 export function downloadedFfmpegPath(dataDir) {
   return join(dataDir, 'ffmpeg', 'ffmpeg.exe')
@@ -47,20 +48,29 @@ export async function findLocalFfmpeg({ dataDir, customPath }) {
   return null
 }
 
-// One candidate attempt: download -> extract -> validate. Extraction uses
-// PowerShell Expand-Archive - the app ships on Windows only, so it is always
-// present and saves a zip dependency. `request` is electron net.request
+// One candidate attempt: download -> verify -> extract -> validate. The
+// archive's SHA-256 must equal the publisher's pinned value before anything is
+// unpacked; a candidate with no pinned value is not downloaded at all.
+// Extraction uses PowerShell Expand-Archive - the app ships on Windows only,
+// so it is always present and saves a zip dependency. The archive and
+// destination paths reach it as environment values read by a fixed command:
+// the user-data path can hold any character, and none of them is ever code. `request` is electron net.request
 // (injected so this module stays importable outside Electron). `signal` is
 // an optional AbortSignal letting the caller cancel an in-flight download;
 // on cancel this resolves { ok: false, canceled: true } so the chain knows
 // to stop rather than fall through to the next candidate.
-async function downloadCandidate({ url, dataDir, request, onProgress, signal }) {
+async function downloadCandidate({ url, dataDir, request, onProgress, signal, expectedSha256 }) {
+  if (!expectedSha256) {
+    return { ok: false, error: 'No publisher checksum is pinned for this archive, so it was not downloaded' }
+  }
+
   const dir = join(dataDir, 'ffmpeg')
   const zipPath = join(dir, 'download.zip')
   const extractDir = join(dir, 'extract')
 
   let canceled = false
   let onAbort
+  const hash = createHash('sha256')
 
   try {
     await new Promise((resolve, reject) => {
@@ -80,6 +90,7 @@ async function downloadCandidate({ url, dataDir, request, onProgress, signal }) 
         const out = createWriteStream(zipPath)
         res.on('data', (chunk) => {
           received += chunk.length
+          hash.update(chunk)
           out.write(chunk)
           if (total) onProgress?.(received / total)
         })
@@ -91,12 +102,20 @@ async function downloadCandidate({ url, dataDir, request, onProgress, signal }) 
       req.end()
     })
 
+    const actualSha256 = hash.digest('hex')
+    if (actualSha256 !== expectedSha256.toLowerCase()) {
+      throw new Error('Checksum mismatch: the downloaded archive is not the one the publisher released')
+    }
+
     rmSync(extractDir, { recursive: true, force: true })
     await new Promise((resolve, reject) => {
       const proc = spawn('powershell.exe', [
-        '-NoProfile', '-Command',
-        `Expand-Archive -LiteralPath "${zipPath}" -DestinationPath "${extractDir}" -Force`,
-      ], { windowsHide: true })
+        '-NoProfile', '-NonInteractive', '-Command',
+        'Expand-Archive -LiteralPath $env:WINRAID_ARCHIVE -DestinationPath $env:WINRAID_DESTINATION -Force',
+      ], {
+        windowsHide: true,
+        env: { ...process.env, WINRAID_ARCHIVE: zipPath, WINRAID_DESTINATION: extractDir },
+      })
       proc.on('error', reject)
       proc.on('close', (code) => {
         code === 0 ? resolve() : reject(new Error('Could not extract the ffmpeg archive'))
@@ -126,7 +145,7 @@ async function downloadCandidate({ url, dataDir, request, onProgress, signal }) 
 // keep trying other mirrors. Progress and the abort signal are wired fresh
 // per attempt, so a failed candidate never leaves its byte count in the next
 // one's reported fraction.
-export async function downloadFfmpeg({ dataDir, request, onProgress, signal }) {
+export async function downloadFfmpeg({ dataDir, request, onProgress, signal, checksums = FFMPEG_WIN64_SHA256 }) {
   if (signal?.aborted) return { ok: false, canceled: true }
 
   mkdirSync(join(dataDir, 'ffmpeg'), { recursive: true })
@@ -135,7 +154,7 @@ export async function downloadFfmpeg({ dataDir, request, onProgress, signal }) {
   for (const url of FFMPEG_WIN64_CANDIDATES) {
     if (signal?.aborted) return { ok: false, canceled: true }
 
-    const result = await downloadCandidate({ url, dataDir, request, onProgress, signal })
+    const result = await downloadCandidate({ url, dataDir, request, onProgress, signal, expectedSha256: checksums[url] })
     if (result.ok || result.canceled) return result
     errors.push(`${url}: ${result.error}`)
   }

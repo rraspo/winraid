@@ -77,4 +77,25 @@ describe('execWithTimeout', () => {
     const client = { exec: vi.fn((cmd, cb) => cb(new Error('exec failed'))) }
     await expect(execWithTimeout(client, 'cmd', 5000)).rejects.toThrow('exec failed')
   })
+
+  it('stops a running command when its signal aborts and rejects as canceled', async () => {
+    const stream = makeStream({ hangMs: 1 })
+    const client = makeClient(stream)
+    const controller = new AbortController()
+
+    const running = execWithTimeout(client, 'ffmpeg ...', 5000, controller.signal)
+    controller.abort()
+
+    await expect(running).rejects.toMatchObject({ name: 'AbortError' })
+    expect(stream.destroy).toHaveBeenCalled()
+  })
+
+  it('does not start a command whose signal is already aborted', async () => {
+    const client = makeClient(makeStream())
+    const controller = new AbortController()
+    controller.abort()
+
+    await expect(execWithTimeout(client, 'ffmpeg ...', 5000, controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
+    expect(client.exec).not.toHaveBeenCalled()
+  })
 })
