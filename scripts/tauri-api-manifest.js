@@ -20,7 +20,8 @@ export function commandName(channel) {
 }
 
 export function parsePreload(source) {
-  const lines = source.split('\n')
+  // A Windows checkout has CRLF line endings; the patterns below are line-anchored.
+  const lines = source.split(/\r?\n/)
   const entries = []
   let group = null
 

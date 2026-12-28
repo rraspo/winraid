@@ -25,6 +25,10 @@ describe('preload coverage', () => {
     expect(manifest, 'run: npm run tauri:manifest').toEqual(expected)
   })
 
+  it('parses a Windows checkout of preload.js (CRLF line endings) the same way', () => {
+    expect(parsePreload(preloadSource.replace(/\r?\n/g, '\r\n'))).toEqual(expected)
+  })
+
   it('exposes every preload method as a function on the shim', () => {
     const { api } = makeApi()
     const missing = expected.map((entry) => entry.path).filter((path) => typeof lookup(api, path) !== 'function')
