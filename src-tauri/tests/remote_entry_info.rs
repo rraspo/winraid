@@ -18,7 +18,10 @@ use winraid_lib::remote::entry_info::{
 #[test]
 fn entry_info_command_stats_the_path_itself_without_following_a_symlink() {
     let cmd = entry_info_command("/mnt/user/media/clip.mp4").unwrap();
-    assert!(cmd.contains("stat -c '%a\\t%U\\t%G\\t%W\\t%F'"), "{cmd}");
+    // GNU stat expands backslash escapes only under --printf; with -c the
+    // server prints a literal backslash-t and the parser rejects the line.
+    assert!(cmd.contains("stat --printf '%a\\t%U\\t%G\\t%W\\t%F\\n'"), "{cmd}");
+    assert!(!cmd.contains("stat -c"), "{cmd}");
     assert!(cmd.contains("'/mnt/user/media/clip.mp4'"));
     assert!(!cmd.contains(" -L"));
 }
@@ -71,6 +74,11 @@ fn treats_a_birth_time_of_0_as_not_reported() {
 fn returns_none_for_malformed_output() {
     assert_eq!(parse_entry_info_output("garbage"), None);
     assert_eq!(parse_entry_info_output(""), None);
+}
+
+#[test]
+fn fails_closed_on_the_literal_backslash_t_output_a_c_format_produces() {
+    assert_eq!(parse_entry_info_output("644\\troot\\troot\\t0\\tregular file\n"), None);
 }
 
 // 'formatMode' > 'renders the classic rwx triplet'

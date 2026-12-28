@@ -5,9 +5,16 @@ import { entryInfoCommand, readlinkCommand, parseEntryInfoOutput, formatMode } f
 describe('entryInfoCommand', () => {
   it('stats the path itself without following a symlink', () => {
     const cmd = entryInfoCommand('/mnt/user/media/clip.mp4')
-    expect(cmd).toContain("stat -c '%a\\t%U\\t%G\\t%W\\t%F'")
     expect(cmd).toContain("'/mnt/user/media/clip.mp4'")
     expect(cmd).not.toContain(' -L')
+  })
+
+  // GNU stat expands backslash escapes only under --printf; with -c the
+  // server prints a literal backslash-t and every attribute read fails.
+  it('uses --printf so the tab and newline escapes are expanded by stat', () => {
+    const cmd = entryInfoCommand('/mnt/user/media/clip.mp4')
+    expect(cmd).toContain("stat --printf '%a\\t%U\\t%G\\t%W\\t%F\\n'")
+    expect(cmd).not.toContain('stat -c')
   })
 
   it('escapes single quotes in the path', () => {
@@ -42,6 +49,10 @@ describe('parseEntryInfoOutput', () => {
 
   it('treats a birth time of 0 as not reported', () => {
     expect(parseEntryInfoOutput('644\tuser\tusers\t0\tregular file\n').created).toBeNull()
+  })
+
+  it('fails closed on the literal backslash-t output a -c format produces', () => {
+    expect(parseEntryInfoOutput('644\\troot\\troot\\t0\\tregular file\n')).toBeNull()
   })
 
   it('returns null for malformed output', () => {

@@ -10,7 +10,7 @@ import { shQuote } from './shell-quote.js'
 /** Stats the path itself (never follows a symlink) so a link reports as a
  *  link rather than whatever it points to. */
 export function entryInfoCommand(remotePath) {
-  return `stat -c '%a\\t%U\\t%G\\t%W\\t%F' -- ${shQuote(remotePath)}`
+  return `stat --printf '%a\\t%U\\t%G\\t%W\\t%F\\n' -- ${shQuote(remotePath)}`
 }
 
 /** Reads a symlink's immediate target — not resolved through further links. */

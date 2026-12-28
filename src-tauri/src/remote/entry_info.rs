@@ -33,10 +33,12 @@ pub struct EntryDetails {
     pub symlink_target: Option<String>,
 }
 
-/// `stat -c '%a\t%U\t%G\t%W\t%F' -- <quoted path>` (`entryInfoCommand`):
-/// stats the path itself, never following a symlink (no `-L`).
+/// `stat --printf '%a\t%U\t%G\t%W\t%F\n' -- <quoted path>`
+/// (`entryInfoCommand`): stats the path itself, never following a symlink (no
+/// `-L`). `--printf` is required: GNU stat expands backslash escapes only
+/// there, so `-c` would print a literal backslash-t.
 pub fn entry_info_command(remote_path: &str) -> Result<String, ShellQuoteError> {
-    Ok(format!("stat -c '%a\\t%U\\t%G\\t%W\\t%F' -- {}", sh_quote(remote_path)?))
+    Ok(format!("stat --printf '%a\\t%U\\t%G\\t%W\\t%F\\n' -- {}", sh_quote(remote_path)?))
 }
 
 /// `readlink -- <quoted path>` (`readlinkCommand`): the immediate target, not
