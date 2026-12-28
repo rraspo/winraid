@@ -1,7 +1,7 @@
 //! Which local files the watcher leaves alone, equal to
 //! `electron/watch-rules.js`.
 
-use std::path::Path;
+use std::path::{Component, Path};
 
 use serde_json::Value;
 
@@ -12,8 +12,7 @@ use serde_json::Value;
 ///
 /// Equal to `isIgnoredName` in `electron/watch-rules.js`.
 pub fn is_ignored_name(name: &str) -> bool {
-    let _ = name;
-    unimplemented!()
+    name.starts_with('.') || name.ends_with(".tmp") || name.ends_with(".part")
 }
 
 /// Whether a path inside the watched folder is ignored: true when any
@@ -28,8 +27,11 @@ pub fn is_ignored_name(name: &str) -> bool {
 ///
 /// A `path` that is not under `root` is judged on its own components.
 pub fn is_ignored_path(root: &Path, path: &Path) -> bool {
-    let _ = (root, path);
-    unimplemented!()
+    let judged = path.strip_prefix(root).unwrap_or(path);
+    judged.components().any(|component| match component {
+        Component::Normal(name) => is_ignored_name(&name.to_string_lossy()),
+        _ => false,
+    })
 }
 
 /// A connection's extension filters, read from its config record
@@ -45,8 +47,10 @@ pub struct ExtensionFilter {
 impl ExtensionFilter {
     /// Reads the filters from a connection record as stored in `config.json`.
     pub fn from_connection(connection: &Value) -> ExtensionFilter {
-        let _ = connection;
-        unimplemented!()
+        ExtensionFilter {
+            extensions: string_list(connection.get("extensions")),
+            ignored_extensions: string_list(connection.get("ignoredExtensions")),
+        }
     }
 }
 
@@ -61,6 +65,26 @@ impl ExtensionFilter {
 /// `path.extname`: a leading dot of the base name is not an extension, so
 /// `.bashrc` has the empty extension).
 pub fn is_extension_blocked(path: &Path, filter: &ExtensionFilter) -> bool {
-    let _ = (path, filter);
-    unimplemented!()
+    let extension = node_extname(path).to_lowercase();
+    if !filter.extensions.is_empty() && !filter.extensions.contains(&extension) {
+        return true;
+    }
+    filter.ignored_extensions.contains(&extension)
+}
+
+/// Node's `path.extname` for a file path: from the last `.` of the base name,
+/// unless that dot is the name's first character.
+fn node_extname(path: &Path) -> String {
+    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    match name.rfind('.') {
+        Some(index) if index > 0 => name[index..].to_string(),
+        _ => String::new(),
+    }
+}
+
+fn string_list(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
 }

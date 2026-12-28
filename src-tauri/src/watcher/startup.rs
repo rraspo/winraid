@@ -28,8 +28,17 @@ impl WatchConnection {
     /// order. A missing or non-list `connections` reads as no connections; an
     /// entry without a string `id` is skipped.
     pub fn list_from_config(config: &Value) -> Vec<WatchConnection> {
-        let _ = config;
-        unimplemented!()
+        let Some(entries) = config.get("connections").and_then(Value::as_array) else { return Vec::new() };
+        entries.iter().filter_map(WatchConnection::from_record).collect()
+    }
+
+    /// One connection record, or `None` when it has no string `id`.
+    pub fn from_record(record: &Value) -> Option<WatchConnection> {
+        let id = record.get("id")?.as_str()?.to_string();
+        let name = record.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+        let local_folder =
+            record.get("localFolder").and_then(Value::as_str).filter(|folder| !folder.is_empty()).map(str::to_string);
+        Some(WatchConnection { id, name, local_folder })
     }
 }
 
@@ -68,8 +77,25 @@ pub fn watchable_connections<F>(connections: &[WatchConnection], folder_exists: 
 where
     F: Fn(&Path) -> io::Result<bool>,
 {
-    let _ = (connections, folder_exists);
-    unimplemented!()
+    let mut watchable = Watchable::default();
+    for connection in connections {
+        let reason = match &connection.local_folder {
+            None => Some(BlockReason::NoFolder),
+            Some(folder) => match folder_exists(Path::new(folder)) {
+                Ok(true) => None,
+                _ => Some(BlockReason::FolderMissing),
+            },
+        };
+        match reason {
+            None => watchable.startable.push(connection.clone()),
+            Some(reason) => watchable.blocked.push(BlockedWatcher {
+                id: connection.id.clone(),
+                name: connection.name.clone(),
+                reason,
+            }),
+        }
+    }
+    watchable
 }
 
 /// What happens to each connection when the app launches.
@@ -97,8 +123,18 @@ pub fn plan_launch_watchers<F>(
 where
     F: Fn(&Path) -> io::Result<bool>,
 {
-    let _ = (connections, stopped_ids, folder_exists);
-    unimplemented!()
+    let stopped_ids = stopped_ids.unwrap_or_default();
+    let mut stopped = Vec::new();
+    let mut remaining = Vec::new();
+    for connection in connections {
+        if stopped_ids.contains(&connection.id) {
+            stopped.push(connection.id.clone());
+        } else {
+            remaining.push(connection.clone());
+        }
+    }
+    let Watchable { startable, blocked } = watchable_connections(&remaining, folder_exists);
+    LaunchPlan { startable, blocked, stopped }
 }
 
 /// The new `stoppedWatchers` list after the user starts (`watching = true`)
@@ -106,8 +142,12 @@ where
 /// removed, and appended once when stopped. `None` reads as empty. Equal to
 /// `withWatchIntent`.
 pub fn with_watch_intent(stopped_ids: Option<&[String]>, connection_id: &str, watching: bool) -> Vec<String> {
-    let _ = (stopped_ids, connection_id, watching);
-    unimplemented!()
+    let mut others: Vec<String> =
+        stopped_ids.unwrap_or_default().iter().filter(|id| id.as_str() != connection_id).cloned().collect();
+    if !watching {
+        others.push(connection_id.to_string());
+    }
+    others
 }
 
 /// The one log line for a connection that could not be watched:
@@ -115,6 +155,9 @@ pub fn with_watch_intent(stopped_ids: Option<&[String]>, connection_id: &str, wa
 /// `Watcher [<id>] not started: watch folder is missing`. Equal to
 /// `describeBlockedWatcher`.
 pub fn describe_blocked_watcher(entry: &BlockedWatcher) -> String {
-    let _ = entry;
-    unimplemented!()
+    let why = match entry.reason {
+        BlockReason::NoFolder => "no watch folder configured",
+        BlockReason::FolderMissing => "watch folder is missing",
+    };
+    format!("Watcher [{}] not started: {why}", entry.id)
 }
