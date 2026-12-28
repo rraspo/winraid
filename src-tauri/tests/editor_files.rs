@@ -293,23 +293,20 @@ async fn an_atomic_save_of_a_new_file_writes_a_temp_file_and_renames_it_into_pla
 }
 
 #[tokio::test]
-async fn an_atomic_save_over_an_existing_file_falls_back_to_unlink_and_rename() {
-    // The fake, like many servers, refuses a rename onto an existing file.
+async fn an_atomic_save_over_an_existing_file_moves_the_original_aside_until_the_new_file_is_in_place() {
+    // The fake, like many servers, refuses a rename onto an existing file. The
+    // original is never deleted while the new bytes exist only as the temp file.
     let nas = FakeNas::new();
     nas.file(IMAGE, "old picture");
 
     write_binary_file(&*nas, IMAGE, &BYTES, true).await.unwrap();
 
-    let temp = temp_name_used(&nas, IMAGE);
-    assert_eq!(
-        nas.calls(),
-        [
-            format!("write_file {temp}"),
-            format!("rename {temp} -> {IMAGE}"),
-            format!("unlink {IMAGE}"),
-            format!("rename {temp} -> {IMAGE}"),
-        ]
-    );
+    let calls = nas.calls();
+    assert!(calls.iter().all(|call| *call != format!("unlink {IMAGE}")), "{calls:?}");
+    let aside = calls.iter().position(|call| call.starts_with(&format!("rename {IMAGE} -> {IMAGE}.winraid-old-"))).expect("original moved aside");
+    let into_place = calls.iter().rposition(|call| call.starts_with("rename ") && call.ends_with(&format!(" -> {IMAGE}"))).unwrap();
+    let delete_aside = calls.iter().position(|call| call.starts_with(&format!("unlink {IMAGE}.winraid-old-"))).expect("aside copy deleted");
+    assert!(aside < into_place && into_place < delete_aside, "{calls:?}");
     assert_eq!(nas.content(IMAGE).unwrap(), BYTES);
     assert_eq!(nas.files(), [IMAGE]);
 }
@@ -332,13 +329,14 @@ async fn an_atomic_save_whose_temp_write_fails_reports_it_cleans_up_and_keeps_th
 #[tokio::test]
 async fn an_atomic_save_that_cannot_replace_the_old_file_reports_it_and_leaves_it_untouched() {
     let nas = FakeNas::new();
-    nas.file(IMAGE, "old picture").fail(Op::Unlink, IMAGE, permission_denied());
+    // Moving the original aside is refused, so it must not be touched at all.
+    nas.file(IMAGE, "old picture").fail(Op::Rename, IMAGE, permission_denied());
 
     let message = error_text(write_binary_file(&*nas, IMAGE, &BYTES, true).await);
 
     assert_eq!(message, "Permission denied");
     let temp = temp_name_used(&nas, IMAGE);
-    assert_eq!(nas.calls_of("unlink"), [format!("unlink {IMAGE}"), format!("unlink {temp}")]);
+    assert_eq!(nas.calls_of("unlink"), [format!("unlink {temp}")], "only the temp file is removed");
     assert_eq!(nas.text(IMAGE).as_deref(), Some("old picture"));
     assert_eq!(nas.files(), [IMAGE], "no temp file is left behind");
 }
