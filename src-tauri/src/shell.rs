@@ -231,7 +231,11 @@ fn set_memory_target<R: Runtime>(window: &WebviewWindow<R>, visible: bool) {
             // SAFETY: the controller is a live COM object owned by the window,
             // and this closure runs on the thread that created it.
             unsafe {
-                if let Ok(core) = webview.controller().CoreWebView2() {
+                let controller = webview.controller();
+                // Hiding the window alone leaves the web view believing it is
+                // on screen, so the GPU process keeps its tiles and surfaces.
+                let _ = controller.SetIsVisible(visible);
+                if let Ok(core) = controller.CoreWebView2() {
                     if let Ok(core) = core.cast::<ICoreWebView2_19>() {
                         let _ = core.SetMemoryUsageTargetLevel(level);
                     }
