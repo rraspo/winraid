@@ -1,0 +1,145 @@
+{
+  "backup": {
+    "sources": [
+      "/mnt/user/media/photos",
+      "/mnt/user/documents"
+    ],
+    "localDest": "D:\\Backups\\Atlas"
+  },
+  "browse": {
+    "cacheMode": "tree",
+    "cacheMutation": "refetch",
+    "dirsFirst": true,
+    "sortPersistence": "per-folder"
+  },
+  "connections": [
+    {
+      "id": "conn-sftp-1",
+      "name": "Atlas",
+      "icon": "server",
+      "type": "sftp",
+      "sftp": {
+        "host": "nas.local",
+        "port": 22,
+        "username": "media",
+        "password": "enc:djEwAQEBAQEBAQEBAQEBFKyXRw3mHEa8OxVrfUcwub8a6qnoo2WokqtriSIFjFnCXvjSS9JBHk81yOI=",
+        "keyPath": "",
+        "remotePath": "/mnt/user/media"
+      },
+      "smb": {
+        "host": "",
+        "share": "",
+        "username": "",
+        "password": "",
+        "remotePath": ""
+      },
+      "localFolder": "C:\\Sync\\Camera",
+      "operation": "copy",
+      "folderMode": "flat",
+      "extensions": [".jpg", ".mp4"],
+      "ignoredExtensions": [".tmp"],
+      "futureConnectionField": { "keep": "me" }
+    },
+    {
+      "id": "conn-smb-2",
+      "name": "Archive share",
+      "icon": null,
+      "type": "smb",
+      "sftp": {
+        "host": "",
+        "port": 22,
+        "username": "",
+        "password": "",
+        "keyPath": "",
+        "remotePath": ""
+      },
+      "smb": {
+        "host": "10.0.0.1",
+        "share": "archive",
+        "username": "backup",
+        "password": "enc:djEwAgICAgICAgICAgIC6EV7lsq8Uimu8Y/KD4ScdeDade1B6HlOd7rK3Q==",
+        "remotePath": "/archive"
+      },
+      "localFolder": "",
+      "operation": "move",
+      "folderMode": "dated",
+      "extensions": [],
+      "ignoredExtensions": []
+    },
+    {
+      "id": "conn-sftp-3",
+      "name": "Spare box",
+      "icon": null,
+      "type": "sftp",
+      "sftp": {
+        "host": "10.0.0.1",
+        "port": 2222,
+        "username": "root",
+        "password": "plain-fallback",
+        "keyPath": "C:\\Keys\\id_ed25519",
+        "remotePath": "/"
+      },
+      "smb": {
+        "host": "",
+        "share": "",
+        "username": "",
+        "password": "",
+        "remotePath": ""
+      },
+      "localFolder": "",
+      "operation": "copy",
+      "folderMode": "flat",
+      "extensions": [],
+      "ignoredExtensions": []
+    }
+  ],
+  "snapshot": {
+    "format": "webp"
+  },
+  "activeConnectionId": "conn-sftp-1",
+  "defaultConnection": "conn-smb-2",
+  "stoppedWatchers": [
+    "conn-smb-2"
+  ],
+  "favoritesByConnection": {
+    "conn-sftp-1": [
+      "/mnt/user/media/photos",
+      "/mnt/user/media/videos"
+    ]
+  },
+  "knownHostKeys": {
+    "nas.local:22": "SHA256:FyfjKwugwbmQ8WmytU1YW8yVG19Xc4EbZEGm0llvwvA",
+    "10.0.0.1:2222": "SHA256:3A9O3fJSEoM2+I+2jzane0Q04dj9yXmSHQvGyz+21Yw"
+  },
+  "thumbSeek": {
+    "mode": "percent",
+    "value": 10
+  },
+  "appearance": {
+    "theme": "dark",
+    "accent": "#3B82F6"
+  },
+  "playDefaults": {
+    "recursive": true,
+    "shuffle": false
+  },
+  "playWall": {
+    "rowHeight": 180
+  },
+  "backupByConnection": {
+    "conn-sftp-1": {
+      "sources": ["/mnt/user/media/photos"],
+      "localDest": "D:\\Backups\\Atlas"
+    }
+  },
+  "trashByConnection": {
+    "conn-sftp-1": {
+      "folder": "/mnt/user/.trash"
+    }
+  },
+  "futureFeature": {
+    "enabled": true,
+    "levels": [1, 2.5, "three"],
+    "nested": { "deep": null }
+  }
+}
