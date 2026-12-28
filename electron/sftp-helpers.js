@@ -59,6 +59,8 @@ export async function mediaWalk(sftp, rootPath, {
 
   function flush() {
     if (timer) { clearTimeout(timer); timer = null }
+    // A cancelled walk delivers nothing more: the buffered tail is dropped.
+    if (signal?.aborted) { buffer = []; return }
     if (buffer.length === 0) return
     const out = buffer
     buffer = []
@@ -66,7 +68,7 @@ export async function mediaWalk(sftp, rootPath, {
   }
 
   function emit(file) {
-    if (typeof onBatch !== 'function') return
+    if (typeof onBatch !== 'function' || signal?.aborted) return
     if (!firstSent) {
       firstSent = true
       onBatch([file])
