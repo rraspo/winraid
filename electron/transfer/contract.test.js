@@ -551,6 +551,7 @@ describe('cancelling', () => {
 
   it('does not start the next job from the cancelled one being overwritten', async () => {
     const engine = await boot()
+    engine.config.transferConcurrency = 1 // one transfer at a time is what this test describes
     const hold = engine.nas.holdNext()
     const first = engine.enqueue(engine.localFile('c1.mkv'), { relPath: 'c1.mkv' })
     const second = engine.enqueue(engine.localFile('c2.mkv'), { relPath: 'c2.mkv' })
@@ -594,6 +595,7 @@ describe('cancelling', () => {
 
   it('aborts the upload in flight within a second and moves on to the next job', async () => {
     const engine = await boot()
+    engine.config.transferConcurrency = 1 // one transfer at a time is what this test describes
     engine.nas.holdNext() // never released: only an abort ends this upload
     const first = engine.enqueue(engine.localFile('c1.mkv'), { relPath: 'c1.mkv' })
     const second = engine.enqueue(engine.localFile('c2.mkv'), { relPath: 'c2.mkv' })
@@ -956,6 +958,7 @@ describe('start, stop, pause, resume', () => {
 
   it('lets the transfer in flight finish when paused, then holds the rest', async () => {
     const engine = await boot()
+    engine.config.transferConcurrency = 1 // one transfer at a time is what this test describes
     const hold = engine.nas.holdNext()
     const first = engine.enqueue(engine.localFile('a.mkv'), { relPath: 'a.mkv' })
     const second = engine.enqueue(engine.localFile('b.mkv'), { relPath: 'b.mkv' })
@@ -972,6 +975,7 @@ describe('start, stop, pause, resume', () => {
 
   it('lets the transfer in flight finish when stopped, then dequeues nothing more', async () => {
     const engine = await boot()
+    engine.config.transferConcurrency = 1 // one transfer at a time is what this test describes
     const hold = engine.nas.holdNext()
     const first = engine.enqueue(engine.localFile('a.mkv'), { relPath: 'a.mkv' })
     const second = engine.enqueue(engine.localFile('b.mkv'), { relPath: 'b.mkv' })
@@ -1149,6 +1153,7 @@ describe('the SSH connection', () => {
 
   it('reopens a connection that dropped mid-batch and retries the job it was carrying', async () => {
     const engine = await boot()
+    engine.config.transferConcurrency = 1 // one transfer at a time is what this test describes
     const ids = ['a', 'b', 'c'].map((name) => engine.enqueue(engine.localFile(`${name}.mkv`, BODY), { relPath: `${name}.mkv` }))
     engine.nas.scriptNext(async (ctx) => ctx.complete())
     engine.nas.scriptNext(async (ctx) => {
@@ -1169,6 +1174,7 @@ describe('the SSH connection', () => {
 
   it('requeues a job whose connection closed under it without any error reaching the upload', async () => {
     const engine = await boot()
+    engine.config.transferConcurrency = 1 // one transfer at a time is what this test describes
     engine.nas.holdNext() // the server went away mid-request: this reply never comes
     const ids = ['a', 'b'].map((name) => engine.enqueue(engine.localFile(`${name}.mkv`), { relPath: `${name}.mkv` }))
     engine.start()
