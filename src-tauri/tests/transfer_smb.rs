@@ -318,7 +318,7 @@ async fn overwrites_its_own_partial_copy_on_retry_different_size_at_target_rel_p
 
     let outcome = rig.run(&job, true, true).await.unwrap();
 
-    assert_eq!(outcome, TransferOutcome::default());
+    assert_eq!(outcome, TransferOutcome { renamed_to: Some("movie (1).mkv".into()), ..TransferOutcome::default() });
     assert_eq!(rig.size_of("movie (1).mkv"), Some(100));
     assert_eq!(rig.size_of("movie.mkv"), Some(5));
 }

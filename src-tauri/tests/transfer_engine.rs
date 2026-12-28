@@ -191,11 +191,11 @@ async fn drops_idle_connections_when_interrupted_after_the_pc_wakes() {
     let rig = rig_with(json!({}), vec![job("job-0", "f0.mkv")]);
     rig.engine.start();
     rig.advance(1_000).await;
-    let before = rig.factory.close_idle_calls();
+    let before = rig.factory.close_all_calls();
 
     rig.engine.interrupt("resume from sleep");
 
-    assert!(rig.factory.close_idle_calls() > before, "interrupt drops idle links at once");
+    assert!(rig.factory.close_all_calls() > before, "interrupt drops idle links at once");
     rig.engine.stop();
 }
 
@@ -586,7 +586,7 @@ async fn sends_started_progress_and_done_events_with_the_jobs_state() {
     let rig = rig_with(json!({}), vec![job("job-1", "a.txt")]);
     rig.factory.script_next(|call| async move {
         call.progress.emit(50, 100);
-        real_sleep(30).await;
+        real_sleep(1).await;
         call.progress.emit(100, 100);
         Ok(TransferOutcome::default())
     });

@@ -540,7 +540,7 @@ async fn overwrites_its_own_partial_upload_on_retry_different_size_at_target_rel
 
     let outcome = protected(&rig, &job, true).await;
 
-    assert_eq!(outcome, TransferOutcome::default());
+    assert_eq!(outcome, TransferOutcome { renamed_to: Some("movie (1).mkv".into()), ..TransferOutcome::default() });
     assert_eq!(rig.nas.put_remotes(), vec!["/base/movie (1).mkv"]);
     assert_eq!(rig.nas.file("/base/movie (1).mkv").unwrap().size, 100);
 }
