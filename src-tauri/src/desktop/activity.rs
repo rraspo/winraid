@@ -27,8 +27,7 @@ pub const ACTIVITY_CAP: usize = 500;
 
 /// `<user_data>/activity.json`. Pure: touches no file.
 pub fn activity_file(user_data: &Path) -> PathBuf {
-    let _ = user_data;
-    unimplemented!()
+    user_data.join("activity.json")
 }
 
 /// The count `activity:tail` uses for its argument, after
@@ -37,16 +36,17 @@ pub fn activity_file(user_data: &Path) -> PathBuf {
 /// not a JSON number gives `50`. A negative number also gives `50` (the
 /// Electron build would pass it on to `slice`, which no caller relies on).
 pub fn tail_count(arg: Option<&Value>) -> usize {
-    let _ = arg;
-    unimplemented!()
+    match arg.and_then(Value::as_f64).map(f64::trunc) {
+        Some(count) if count >= 1.0 => count as usize,
+        _ => 50,
+    }
 }
 
 /// The path `activity:reveal` shows in Explorer: the argument when it is a
 /// string with at least one non-whitespace character, otherwise `None`
 /// (the handler then answers `{ ok: false }`).
 pub fn reveal_target(arg: Option<&Value>) -> Option<&str> {
-    let _ = arg;
-    unimplemented!()
+    arg.and_then(Value::as_str).filter(|path| !path.trim().is_empty())
 }
 
 /// Why writing the history file failed.
@@ -57,14 +57,38 @@ pub enum ActivityError {
 
 /// The feed, newest entry last internally.
 pub struct ActivityStore {
-    _state: (),
+    file: Option<PathBuf>,
+    clock: Arc<dyn Clock>,
+    entries: Vec<Value>,
+    last_id: u64,
+    dirty: bool,
+}
+
+/// The entries of an `activity.json` text, or none when it does not parse or
+/// `entries` is not an array.
+fn read_entries(text: &str) -> Vec<Value> {
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(mut root)) => match root.remove("entries") {
+            Some(Value::Array(entries)) => entries,
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// `Number(entry.id) || 0` for the ids this side writes: a positive numeric
+/// id, anything else 0.
+fn numeric_id(entry: &Value) -> u64 {
+    match entry.get("id").and_then(Value::as_f64) {
+        Some(id) if id.is_finite() && id >= 1.0 => id as u64,
+        _ => 0,
+    }
 }
 
 impl ActivityStore {
     /// A store with no file behind it (history lives only for this run).
     pub fn in_memory(clock: Arc<dyn Clock>) -> ActivityStore {
-        let _ = clock;
-        unimplemented!()
+        ActivityStore { file: None, clock, entries: Vec::new(), last_id: 0, dirty: false }
     }
 
     /// A store backed by `file`, loading the history recorded by earlier
@@ -75,8 +99,12 @@ impl ActivityStore {
     /// Ids handed out from here on continue above the largest numeric `id`
     /// read back (entries without a numeric id count as 0).
     pub fn open(file: &Path, clock: Arc<dyn Clock>) -> ActivityStore {
-        let _ = (file, clock);
-        unimplemented!()
+        let mut entries = std::fs::read_to_string(file).map(|text| read_entries(&text)).unwrap_or_default();
+        if entries.len() > ACTIVITY_CAP {
+            entries.drain(..entries.len() - ACTIVITY_CAP);
+        }
+        let last_id = entries.iter().map(numeric_id).max().unwrap_or(0);
+        ActivityStore { file: Some(file.to_path_buf()), clock, entries, last_id, dirty: false }
     }
 
     /// Appends `entry` (an object), stamping it with the next id (always
@@ -85,25 +113,51 @@ impl ActivityStore {
     /// Drops the oldest entries past [`ACTIVITY_CAP`], marks the store dirty
     /// and returns the stamped entry: the `activity:entry` event payload.
     pub fn push(&mut self, entry: Value) -> Value {
-        let _ = entry;
-        unimplemented!()
+        let mut stamped = match entry {
+            Value::Object(fields) => fields,
+            _ => serde_json::Map::new(),
+        };
+        self.last_id += 1;
+        stamped.insert("id".to_string(), Value::from(self.last_id));
+        stamped.insert("ts".to_string(), Value::from(self.clock.now().epoch_ms));
+        let stamped = Value::Object(stamped);
+        self.entries.push(stamped.clone());
+        if self.entries.len() > ACTIVITY_CAP {
+            self.entries.drain(..self.entries.len() - ACTIVITY_CAP);
+        }
+        self.dirty = true;
+        stamped
     }
 
     /// Up to `n` entries, newest first.
     pub fn tail(&self, n: usize) -> Vec<Value> {
-        let _ = n;
-        unimplemented!()
+        self.entries.iter().rev().take(n).cloned().collect()
     }
 
     /// Empties the history and marks the store dirty, so the next flush
     /// writes `{"entries":[]}`.
     pub fn clear(&mut self) {
-        unimplemented!()
+        self.entries.clear();
+        self.dirty = true;
     }
 
     /// Writes the history to the file now if anything changed since the last
     /// write (no-op for an in-memory store or a clean one).
     pub fn flush(&mut self) -> Result<(), ActivityError> {
-        unimplemented!()
+        let Some(file) = self.file.as_ref() else { return Ok(()) };
+        if !self.dirty {
+            return Ok(());
+        }
+        let mut tmp_name = file.as_os_str().to_os_string();
+        tmp_name.push(".tmp");
+        let tmp = PathBuf::from(tmp_name);
+        let text = serde_json::to_string(&serde_json::json!({ "entries": self.entries }))
+            .map_err(|error| ActivityError::Io(error.to_string()))?;
+        std::fs::write(&tmp, text)
+            .map_err(|error| ActivityError::Io(format!("{} could not be written: {error}", tmp.display())))?;
+        std::fs::rename(&tmp, file)
+            .map_err(|error| ActivityError::Io(format!("{} could not be replaced: {error}", file.display())))?;
+        self.dirty = false;
+        Ok(())
     }
 }

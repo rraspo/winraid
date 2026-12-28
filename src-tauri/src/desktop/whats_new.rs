@@ -43,8 +43,16 @@ pub enum WhatsNewError {
 /// `version` in `MAJOR.MINOR.PATCH` form and a non-empty `highlights` array
 /// of `{ icon, title, body }` strings. Unknown fields are ignored.
 pub fn parse_whats_new(text: &str) -> Result<WhatsNew, WhatsNewError> {
-    let _ = text;
-    unimplemented!()
+    let notes: WhatsNew = serde_json::from_str(text).map_err(|error| WhatsNewError::Malformed(error.to_string()))?;
+    let parts: Vec<&str> = notes.version.split('.').collect();
+    let semver = parts.len() == 3 && parts.iter().all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
+    if !semver {
+        return Err(WhatsNewError::BadVersion(notes.version));
+    }
+    if notes.highlights.is_empty() {
+        return Err(WhatsNewError::NoHighlights);
+    }
+    Ok(notes)
 }
 
 /// Whether to open What's New on launch.
@@ -71,6 +79,11 @@ pub fn whats_new_decision(
     notes: &Result<WhatsNew, WhatsNewError>,
     seen: Option<&Value>,
 ) -> WhatsNewDecision {
-    let _ = (app_version, notes, seen);
-    unimplemented!()
+    let written_for_this_version = matches!(notes, Ok(notes) if notes.version == app_version);
+    let already_seen = matches!(seen, Some(Value::String(version)) if version == app_version);
+    if written_for_this_version && !already_seen {
+        WhatsNewDecision::Show
+    } else {
+        WhatsNewDecision::Skip
+    }
 }

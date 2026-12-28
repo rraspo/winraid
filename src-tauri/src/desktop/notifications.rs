@@ -42,8 +42,18 @@ pub struct DesktopNotification {
 /// | `UpdateDownloaded`          | `WinRaid update ready` | `v<version> — restart to apply.` |
 /// | `TransferSkipped`, `TransferCancelledInFlight`, `TransferRequeued` | none | |
 pub fn notification_for(event: &NotifyEvent) -> Option<DesktopNotification> {
-    let _ = event;
-    unimplemented!()
+    let (title, body) = match event {
+        NotifyEvent::TransferComplete { landed_name } => ("Transfer complete", landed_name.clone()),
+        NotifyEvent::TransferConflict { filename } => {
+            ("Transfer failed", format!("{filename}: Already exists on remote — local file kept"))
+        }
+        NotifyEvent::TransferFailed { filename, reason } => ("Transfer failed", format!("{filename}: {reason}")),
+        NotifyEvent::UpdateDownloaded { version } => ("WinRaid update ready", format!("v{version} — restart to apply.")),
+        NotifyEvent::TransferSkipped { .. }
+        | NotifyEvent::TransferCancelledInFlight { .. }
+        | NotifyEvent::TransferRequeued { .. } => return None,
+    };
+    Some(DesktopNotification { title: title.to_string(), body, silent: false })
 }
 
 /// The platform side of notifications.
@@ -55,6 +65,7 @@ pub trait Notifier {
 /// Mirrors `notify(title, body)`: shows `{ title, body, silent: false }`
 /// when the platform supports notifications; does nothing otherwise.
 pub fn notify(notifier: &dyn Notifier, title: &str, body: &str) {
-    let _ = (notifier, title, body);
-    unimplemented!()
+    if notifier.is_supported() {
+        notifier.show(&DesktopNotification { title: title.to_string(), body: body.to_string(), silent: false });
+    }
 }

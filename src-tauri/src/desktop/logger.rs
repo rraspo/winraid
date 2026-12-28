@@ -18,6 +18,8 @@
 //!   [`crate::desktop::renderer_log`]).
 //! - No size cap, rotation by size or retention: old day files stay.
 
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -37,14 +39,22 @@ pub enum LogLevel {
 impl LogLevel {
     /// `"info"`, `"warn"` or `"error"`.
     pub fn as_str(&self) -> &'static str {
-        unimplemented!()
+        match self {
+            LogLevel::Info => "info",
+            LogLevel::Warn => "warn",
+            LogLevel::Error => "error",
+        }
     }
 
     /// The level named by `name` (exactly `"info"`, `"warn"` or `"error"`),
     /// or `None` for anything else.
     pub fn parse(name: &str) -> Option<LogLevel> {
-        let _ = name;
-        unimplemented!()
+        match name {
+            "info" => Some(LogLevel::Info),
+            "warn" => Some(LogLevel::Warn),
+            "error" => Some(LogLevel::Error),
+            _ => None,
+        }
     }
 }
 
@@ -78,21 +88,45 @@ pub enum LogError {
 
 /// `<user_data>/logs`. Pure: touches no file.
 pub fn logs_dir(user_data: &Path) -> PathBuf {
-    let _ = user_data;
-    unimplemented!()
+    user_data.join("logs")
 }
 
 /// `YYYY-MM-DD.log` for the LOCAL date of `moment`.
 pub fn log_file_name(moment: &Moment) -> String {
-    let _ = moment;
-    unimplemented!()
+    format!("{}.log", moment.local_date())
 }
 
 /// One file line, newline included:
 /// `[<local HH:MM:SS of moment>] [<LEVEL padded to 5>] <message>\n`.
 pub fn format_log_line(moment: &Moment, level: LogLevel, message: &str) -> String {
-    let _ = (moment, level, message);
-    unimplemented!()
+    format!("[{}] [{:<5}] {}\n", moment.local_time(), level.as_str().to_ascii_uppercase(), message)
+}
+
+/// Matches `^\[(\d{2}:\d{2}:\d{2})] \[(\w+)\s*] (.+)$` (JavaScript semantics:
+/// `\d` and `\w` are ASCII, `.` stops at `\r`, U+2028 and U+2029) and
+/// returns the time, the level and the message.
+fn match_tail_line(line: &str) -> Option<(&str, &str, &str)> {
+    let rest = line.strip_prefix('[')?;
+    let time = rest.get(..8)?;
+    let time_shape = time.bytes().enumerate().all(|(index, byte)| match index {
+        2 | 5 => byte == b':',
+        _ => byte.is_ascii_digit(),
+    });
+    if !time_shape {
+        return None;
+    }
+    let rest = rest[8..].strip_prefix("] [")?;
+    let level_len = rest.bytes().take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_').count();
+    if level_len == 0 {
+        return None;
+    }
+    let level = &rest[..level_len];
+    let rest = rest[level_len..].trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let message = rest.strip_prefix("] ")?;
+    if message.is_empty() || message.contains(['\r', '\u{2028}', '\u{2029}']) {
+        return None;
+    }
+    Some((time, level, message))
 }
 
 /// Parses the last `n` non-empty lines of a log file's `content`, the way the
@@ -108,20 +142,54 @@ pub fn format_log_line(moment: &Moment, level: LogLevel, message: &str) -> Strin
 ///   becomes `{ level: "info", message: <the whole line>, ts: 0,
 ///   key: "tail-<i>" }`.
 pub fn parse_tail(content: &str, n: usize, today: &Moment) -> Vec<TailLine> {
-    let _ = (content, n, today);
-    unimplemented!()
+    let lines: Vec<&str> = content.split('\n').filter(|line| !line.is_empty()).collect();
+    let kept = if n == 0 { &lines[..] } else { &lines[lines.len().saturating_sub(n)..] };
+    kept.iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let matched = match_tail_line(line)
+                .and_then(|(time, level, message)| today.at_local_time(time).map(|ts| (ts, level, message)));
+            match matched {
+                Some((ts, level, message)) => TailLine {
+                    level: level.to_ascii_lowercase(),
+                    message: message.to_string(),
+                    ts,
+                    key: format!("tail-{index}-{ts}"),
+                },
+                None => TailLine {
+                    level: "info".to_string(),
+                    message: (*line).to_string(),
+                    ts: 0,
+                    key: format!("tail-{index}"),
+                },
+            }
+        })
+        .collect()
 }
 
 /// [`parse_tail`] over the file at `path`; an empty list when the file is
 /// missing or unreadable (never an error).
 pub fn tail_file(path: &Path, n: usize, today: &Moment) -> Vec<TailLine> {
-    let _ = (path, n, today);
-    unimplemented!()
+    match fs::read(path) {
+        Ok(bytes) => parse_tail(&String::from_utf8_lossy(&bytes), n, today),
+        Err(_) => Vec::new(),
+    }
 }
 
 /// The open log: today's file in `<userData>/logs`.
 pub struct Logger {
-    _state: (),
+    dir: PathBuf,
+    clock: Arc<dyn Clock>,
+    path: PathBuf,
+    /// The local date of the open file, `YYYY-MM-DD`.
+    date: String,
+    /// `None` after a rollover or a clear failed to reopen the file; the
+    /// next line tries again.
+    file: Option<File>,
+}
+
+fn open_append(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().create(true).append(true).open(path)
 }
 
 impl Logger {
@@ -131,14 +199,20 @@ impl Logger {
     /// created or opened (a read-only location, a file where the folder
     /// should be).
     pub fn open(user_data: &Path, clock: Arc<dyn Clock>) -> Result<Logger, LogError> {
-        let _ = (user_data, clock);
-        unimplemented!()
+        let dir = logs_dir(user_data);
+        fs::create_dir_all(&dir)
+            .map_err(|error| LogError::Unavailable(format!("The logs folder {} could not be created: {error}", dir.display())))?;
+        let now = clock.now();
+        let path = dir.join(log_file_name(&now));
+        let file = open_append(&path)
+            .map_err(|error| LogError::Unavailable(format!("The log file {} could not be opened: {error}", path.display())))?;
+        Ok(Logger { dir, clock, path, date: now.local_date(), file: Some(file) })
     }
 
     /// Absolute path of the file currently open: what `log:get-path` returns
     /// and `log:reveal` shows. Changes after a rollover.
     pub fn path(&self) -> PathBuf {
-        unimplemented!()
+        self.path.clone()
     }
 
     /// Writes one line stamped with the clock's current moment, rolling over
@@ -147,13 +221,37 @@ impl Logger {
     /// the caller to emit. A failed write is swallowed (logging never fails
     /// the operation being logged); the entry is still returned.
     pub fn log(&mut self, level: LogLevel, message: &str) -> LogEntry {
-        let _ = (level, message);
-        unimplemented!()
+        let now = self.clock.now();
+        let today = now.local_date();
+        if today != self.date {
+            self.file = None;
+            self.path = self.dir.join(log_file_name(&now));
+            self.date = today;
+        }
+        if self.file.is_none() {
+            self.file = open_append(&self.path).ok();
+        }
+        if let Some(file) = self.file.as_mut() {
+            let _ = file.write_all(format_log_line(&now, level, message).as_bytes());
+        }
+        LogEntry { level, message: message.to_string(), ts: now.epoch_ms }
     }
 
     /// `log:clear`: truncates the open file to zero bytes and keeps
     /// appending to it.
     pub fn clear(&mut self) -> Result<(), LogError> {
-        unimplemented!()
+        // The append handle may lack the write access truncation needs on
+        // Windows, so truncate through a fresh handle and reopen for append.
+        self.file = None;
+        let truncated = OpenOptions::new().create(true).write(true).truncate(true).open(&self.path);
+        if let Err(error) = truncated {
+            self.file = open_append(&self.path).ok();
+            return Err(LogError::Io(format!("The log file {} could not be cleared: {error}", self.path.display())));
+        }
+        drop(truncated);
+        let reopened = open_append(&self.path)
+            .map_err(|error| LogError::Io(format!("The log file {} could not be reopened: {error}", self.path.display())))?;
+        self.file = Some(reopened);
+        Ok(())
     }
 }

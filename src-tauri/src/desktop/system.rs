@@ -13,8 +13,13 @@ pub const ONLY_HTTP_ERROR: &str = "Only http(s) URLs are supported";
 /// `javascript:`, `file:`, `data:`, `ftp:` and every other scheme, as well as
 /// non-string arguments.
 pub fn fetchable_url(arg: Option<&Value>) -> Result<&str, &'static str> {
-    let _ = arg;
-    unimplemented!()
+    let url = arg.and_then(Value::as_str).ok_or(ONLY_HTTP_ERROR)?;
+    let has_prefix = |prefix: &str| url.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix));
+    if has_prefix("http://") || has_prefix("https://") {
+        Ok(url)
+    } else {
+        Err(ONLY_HTTP_ERROR)
+    }
 }
 
 /// Mirrors `normalizeSystemAccent`: Windows reports the accent colour as
@@ -22,6 +27,10 @@ pub fn fetchable_url(arg: Option<&Value>) -> Result<&str, &'static str> {
 /// the first six characters upper-cased, or `None` when `color` is missing
 /// or shorter than six characters.
 pub fn normalize_system_accent(color: Option<&str>) -> Option<String> {
-    let _ = color;
-    unimplemented!()
+    let color = color?;
+    if color.chars().count() < 6 {
+        return None;
+    }
+    let rgb: String = color.chars().take(6).collect();
+    Some(format!("#{}", rgb.to_uppercase()))
 }

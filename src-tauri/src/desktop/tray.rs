@@ -42,8 +42,10 @@ pub enum TrayAction {
 /// Mirrors `wireTrayEvents`: left click and right click open the flyout
 /// (the flyout is the menu); double click raises the main window.
 pub fn tray_action(gesture: TrayGesture) -> TrayAction {
-    let _ = gesture;
-    unimplemented!()
+    match gesture {
+        TrayGesture::Click | TrayGesture::RightClick => TrayAction::ShowFlyout,
+        TrayGesture::DoubleClick => TrayAction::ShowMain,
+    }
 }
 
 /// A step the shell performs on its windows.
@@ -90,8 +92,17 @@ pub enum TrayCommand {
 ///   `tray:open-connection` with `id` to the main window.
 /// - `Quit`: mark quitting, then quit.
 pub fn tray_command_effects(command: &TrayCommand) -> Vec<WindowEffect> {
-    let _ = command;
-    unimplemented!()
+    match command {
+        TrayCommand::OpenFlyout => flyout_reveal(true),
+        TrayCommand::ShowMain => vec![WindowEffect::ShowMain, WindowEffect::FocusMain, WindowEffect::HideFlyout],
+        TrayCommand::OpenConnection(id) => vec![
+            WindowEffect::ShowMain,
+            WindowEffect::FocusMain,
+            WindowEffect::HideFlyout,
+            WindowEffect::EmitToMain { channel: "tray:open-connection".to_string(), payload: id.clone() },
+        ],
+        TrayCommand::Quit => vec![WindowEffect::MarkQuitting, WindowEffect::Quit],
+    }
 }
 
 /// Revealing the flyout (`showTrayFlyout`'s `reveal`): position it, show it,
@@ -100,8 +111,11 @@ pub fn tray_command_effects(command: &TrayCommand) -> Vec<WindowEffect> {
 /// while hidden. A first open waits for the flyout's first paint before
 /// these effects run; that wait is the shell's job.
 pub fn flyout_reveal(is_reopen: bool) -> Vec<WindowEffect> {
-    let _ = is_reopen;
-    unimplemented!()
+    let mut effects = vec![WindowEffect::PositionFlyout, WindowEffect::ShowFlyout, WindowEffect::FocusFlyout];
+    if is_reopen {
+        effects.push(WindowEffect::EmitToFlyout { channel: "tray:opened".to_string(), payload: Value::Null });
+    }
+    effects
 }
 
 /// What happens to the main window when it is asked to close (the OS close
@@ -117,24 +131,31 @@ pub enum CloseDecision {
 /// Mirrors the main window's `close` handler: hide to the tray unless a real
 /// quit is in progress.
 pub fn on_close_requested(is_quitting: bool) -> CloseDecision {
-    let _ = is_quitting;
-    unimplemented!()
+    if is_quitting {
+        CloseDecision::Close
+    } else {
+        CloseDecision::HideToTray
+    }
 }
 
 /// Mirrors the `second-instance` handler: a second launch focuses the
 /// running window: restore it first when minimized, then show and focus it.
 /// The second process itself exits without opening a window.
 pub fn second_instance_effects(main_minimized: bool) -> Vec<WindowEffect> {
-    let _ = main_minimized;
-    unimplemented!()
+    let mut effects = Vec::with_capacity(3);
+    if main_minimized {
+        effects.push(WindowEffect::RestoreMain);
+    }
+    effects.push(WindowEffect::ShowMain);
+    effects.push(WindowEffect::FocusMain);
+    effects
 }
 
 /// Whether a launch with these command-line arguments (program name
 /// excluded) starts hidden in the tray: true when any argument equals
 /// [`START_HIDDEN_ARG`]. A normal launch shows the main window.
 pub fn starts_hidden(args: &[String]) -> bool {
-    let _ = args;
-    unimplemented!()
+    args.iter().any(|arg| arg == START_HIDDEN_ARG)
 }
 
 /// A rectangle in screen pixels.
@@ -160,6 +181,18 @@ pub struct Rect {
 ///   larger than the work area ends up at `area.start + area.size - size`.
 /// - The result keeps the flyout's width and height.
 pub fn position_flyout(tray: Rect, flyout: Rect, work_area: Rect) -> Rect {
-    let _ = (tray, flyout, work_area);
-    unimplemented!()
+    let centre = f64::from(tray.x) + f64::from(tray.width) / 2.0 - f64::from(flyout.width) / 2.0;
+    // Math.round: halves go up, towards positive infinity.
+    let x = (centre + 0.5).floor() as i32;
+    let mut y = tray.y - flyout.height;
+    if y < work_area.y {
+        y = tray.y + tray.height;
+    }
+    let clamp = |value: i32, start: i32, size: i32, own: i32| value.max(start).min(start + size - own);
+    Rect {
+        x: clamp(x, work_area.x, work_area.width, flyout.width),
+        y: clamp(y, work_area.y, work_area.height, flyout.height),
+        width: flyout.width,
+        height: flyout.height,
+    }
 }

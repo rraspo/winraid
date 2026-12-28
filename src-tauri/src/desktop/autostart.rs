@@ -40,8 +40,11 @@ pub struct ElectronLoginItem {
 /// (switched off in Task Manager), `None` for an empty value or any other
 /// first byte (no usable record).
 pub fn startup_approved_state(bytes: &[u8]) -> Option<bool> {
-    let _ = bytes;
-    unimplemented!()
+    match bytes.first()? {
+        0x02 | 0x06 => Some(true),
+        0x03 | 0x07 => Some(false),
+        _ => None,
+    }
 }
 
 /// The autostart plugin call to make.
@@ -65,6 +68,13 @@ pub enum AutostartCall {
 /// - `Disable` otherwise, which is what every user who never set one up gets:
 ///   the Electron build did not start with Windows, so neither does this one.
 pub fn carry_over_autostart(electron: &ElectronLoginItem, already_carried_over: bool) -> AutostartCall {
-    let _ = (electron, already_carried_over);
-    unimplemented!()
+    if already_carried_over {
+        return AutostartCall::Leave;
+    }
+    let switched_off = electron.startup_approved.as_deref().and_then(startup_approved_state) == Some(false);
+    if electron.run_value_present && !switched_off {
+        AutostartCall::Enable
+    } else {
+        AutostartCall::Disable
+    }
 }
