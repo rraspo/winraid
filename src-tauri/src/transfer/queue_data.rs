@@ -14,7 +14,7 @@
 //! ```
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// Upper bound on the persisted tombstone list; trimming keeps the newest.
 pub const MAX_CLEARED_ENTRIES: usize = 5000;
@@ -114,12 +114,101 @@ pub struct QueueData {
 ///
 /// A job entry that is not an object with a string `id`, a string `srcPath`
 /// and a known `status` is dropped rather than failing the load.
-pub fn normalize_queue_data(_raw: &Value) -> QueueData {
-    todo!("normalize_queue_data")
+pub fn normalize_queue_data(raw: &Value) -> QueueData {
+    match raw {
+        Value::Array(entries) => {
+            let jobs = read_jobs(entries);
+            let lifetime_completed = count_done(&jobs);
+            QueueData { jobs, lifetime_completed, cleared: Vec::new() }
+        }
+        Value::Object(object) => {
+            let jobs = object.get("jobs").and_then(Value::as_array).map(|entries| read_jobs(entries)).unwrap_or_default();
+            let stored = object.get("lifetimeCompleted").and_then(Value::as_f64).filter(|number| number.is_finite());
+            // Never report fewer than the DONE jobs currently on disk.
+            let lifetime_completed = (stored.unwrap_or(0.0).max(0.0) as u64).max(count_done(&jobs));
+            let cleared = object.get("cleared").map(read_cleared).unwrap_or_default();
+            QueueData { jobs, lifetime_completed, cleared }
+        }
+        _ => QueueData::default(),
+    }
 }
 
 /// The JSON `queue.json` is written as: the object form above, jobs in queue
 /// order.
-pub fn queue_file_value(_data: &QueueData) -> Value {
-    todo!("queue_file_value")
+pub fn queue_file_value(data: &QueueData) -> Value {
+    json!({
+        "jobs": data.jobs,
+        "lifetimeCompleted": data.lifetime_completed,
+        "cleared": data.cleared,
+    })
+}
+
+fn count_done(jobs: &[Job]) -> u64 {
+    jobs.iter().filter(|job| job.status == JobStatus::Done).count() as u64
+}
+
+fn read_jobs(entries: &[Value]) -> Vec<Job> {
+    entries.iter().filter_map(read_job).collect()
+}
+
+/// One persisted job; an entry that is not an object with a string `id`, a
+/// string `srcPath` and a known `status` is dropped. Every other field falls
+/// back to its default, so a file a newer or older build wrote still loads.
+fn read_job(entry: &Value) -> Option<Job> {
+    let object = entry.as_object()?;
+    let id = object.get("id")?.as_str()?.to_string();
+    let src_path = object.get("srcPath")?.as_str()?.to_string();
+    let status = match object.get("status")?.as_str()? {
+        "PENDING" => JobStatus::Pending,
+        "TRANSFERRING" => JobStatus::Transferring,
+        "DONE" => JobStatus::Done,
+        "ERROR" => JobStatus::Error,
+        _ => return None,
+    };
+    let text = |key: &str| object.get(key).and_then(Value::as_str).map(str::to_string);
+    let whole = |key: &str| object.get(key).and_then(Value::as_f64).filter(|number| number.is_finite()).map(|number| number as i64);
+    Some(Job {
+        id,
+        src_path,
+        filename: text("filename").unwrap_or_default(),
+        rel_path: text("relPath").unwrap_or_default(),
+        size: whole("size").filter(|size| *size >= 0).map(|size| size as u64),
+        status,
+        progress: object.get("progress").and_then(Value::as_f64).unwrap_or(0.0),
+        error_msg: text("errorMsg").unwrap_or_default(),
+        error_at: whole("errorAt"),
+        operation: text("operation").unwrap_or_else(default_operation),
+        connection_id: text("connectionId"),
+        remote_dest: text("remoteDest"),
+        retries: whole("retries").and_then(|retries| u32::try_from(retries).ok()).unwrap_or(0),
+        created_at: whole("createdAt").unwrap_or(0),
+        target_rel_path: text("targetRelPath"),
+    })
+}
+
+/// The tombstones: entries without a non-empty string `srcPath` are dropped,
+/// the newest [`MAX_CLEARED_ENTRIES`] are kept.
+fn read_cleared(raw: &Value) -> Vec<ClearedEntry> {
+    let Some(entries) = raw.as_array() else { return Vec::new() };
+    let mut cleared: Vec<ClearedEntry> = entries
+        .iter()
+        .filter_map(|entry| {
+            let object = entry.as_object()?;
+            let src_path = object.get("srcPath")?.as_str().filter(|path| !path.is_empty())?.to_string();
+            Some(ClearedEntry {
+                src_path,
+                connection_id: object.get("connectionId").and_then(Value::as_str).map(str::to_string),
+                cleared_at: object
+                    .get("clearedAt")
+                    .and_then(Value::as_f64)
+                    .filter(|number| number.is_finite())
+                    .map(|number| number as i64)
+                    .unwrap_or(0),
+            })
+        })
+        .collect();
+    if cleared.len() > MAX_CLEARED_ENTRIES {
+        cleared.drain(..cleared.len() - MAX_CLEARED_ENTRIES);
+    }
+    cleared
 }

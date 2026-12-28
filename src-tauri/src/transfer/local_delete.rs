@@ -29,15 +29,53 @@ pub enum LocalDelete {
 /// leave the file behind. An already-gone file counts as deleted either way
 /// (a missing file at the outright delete is not a failure). Any other
 /// outright failure is [`LocalDelete::Failed`] with its message.
-pub fn delete_local_file(_trash: &dyn LocalTrash, _path: &Path) -> LocalDelete {
-    todo!("delete_local_file")
+pub fn delete_local_file(trash: &dyn LocalTrash, path: &Path) -> LocalDelete {
+    let reason = match trash.trash(path) {
+        Ok(()) => return LocalDelete::Recycled,
+        Err(reason) => reason,
+    };
+    match std::fs::remove_file(path) {
+        Ok(()) => LocalDelete::Deleted { reason },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => LocalDelete::Deleted { reason },
+        Err(error) => LocalDelete::Failed { error: error.to_string() },
+    }
 }
 
 /// The real bin (the Windows shell's recycle operation).
 pub struct SystemTrash;
 
 impl LocalTrash for SystemTrash {
+    #[cfg(windows)]
+    fn trash(&self, path: &Path) -> Result<(), String> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::{
+            SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW,
+        };
+
+        // The shell wants a list of paths ending in two NUL characters.
+        let mut from: Vec<u16> = path.as_os_str().encode_wide().collect();
+        from.extend([0, 0]);
+        let flags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16;
+        let mut operation = SHFILEOPSTRUCTW {
+            wFunc: FO_DELETE,
+            pFrom: PCWSTR(from.as_ptr()),
+            fFlags: flags,
+            ..Default::default()
+        };
+        // SAFETY: `operation` and the buffer `from` points into outlive the call.
+        let status = unsafe { SHFileOperationW(&mut operation) };
+        if status != 0 {
+            return Err(format!("the Recycle Bin refused the file (shell error {status:#x})"));
+        }
+        if operation.fAnyOperationsAborted.as_bool() {
+            return Err("the Recycle Bin operation was aborted".to_string());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
     fn trash(&self, _path: &Path) -> Result<(), String> {
-        todo!("SystemTrash::trash")
+        Err("the Recycle Bin is only available on Windows".to_string())
     }
 }

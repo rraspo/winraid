@@ -106,15 +106,34 @@ pub fn host_key_changed_message(host: &str, pinned: &str, presented: &str) -> St
 /// `Err(message)` to refuse the connection with that message.
 pub type HostKeyCheck = Arc<dyn Fn(&str, u16, &[u8]) -> Result<(), String> + Send + Sync>;
 
+/// What a connection reports once it is over: `None` while it lives, then
+/// `Some(None)` for a hang-up by the server and `Some(Some(reason))` for a
+/// failure (a reset, unanswered keepalives).
+pub type ClosedSignal = tokio::sync::watch::Receiver<Option<Option<String>>>;
+
 struct ClientHandler {
     host: String,
     port: u16,
     check: HostKeyCheck,
     refusal: Arc<Mutex<Option<String>>>,
+    closed: tokio::sync::watch::Sender<Option<Option<String>>>,
 }
 
 impl client::Handler for ClientHandler {
     type Error = russh::Error;
+
+    async fn disconnected(&mut self, reason: client::DisconnectReason<Self::Error>) -> Result<(), Self::Error> {
+        match reason {
+            client::DisconnectReason::ReceivedDisconnect(_) => {
+                self.closed.send_replace(Some(None));
+                Ok(())
+            }
+            client::DisconnectReason::Error(error) => {
+                self.closed.send_replace(Some(Some(error.to_string())));
+                Err(error)
+            }
+        }
+    }
 
     async fn check_server_key(&mut self, server_key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
         let raw = match server_key {
@@ -136,18 +155,33 @@ impl client::Handler for ClientHandler {
     }
 }
 
-/// A connected, authenticated session with its SFTP channel open.
-pub struct SshSession {
-    handle: Handle<ClientHandler>,
-    sftp: RawSftpSession,
+/// Why a connection could not be made: the message the Electron build
+/// reports, and the OS error kind when the TCP connect itself failed (so a
+/// caller can tell "the NAS is unreachable" from "the login was refused").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectFailure {
+    pub message: String,
+    pub io_kind: Option<std::io::ErrorKind>,
 }
 
-impl SshSession {
-    /// Connects, verifies the host key through `check`, logs in and opens the
-    /// SFTP subsystem. Errors are the messages the Electron build reports
-    /// (`Cannot read key file: ...`, the host-key-changed text, the transport's
-    /// own message).
-    pub async fn connect(target: &SshTarget, check: HostKeyCheck) -> Result<SshSession, String> {
+impl From<String> for ConnectFailure {
+    fn from(message: String) -> ConnectFailure {
+        ConnectFailure { message, io_kind: None }
+    }
+}
+
+/// A connected, authenticated SSH connection that carries no channel yet.
+pub struct SshConnection {
+    handle: Handle<ClientHandler>,
+    closed: ClosedSignal,
+}
+
+impl SshConnection {
+    /// Connects, verifies the host key through `check`, and logs in (a key
+    /// file first when the target has one, then the password). Errors are
+    /// the messages the Electron build reports (`Cannot read key file: ...`,
+    /// the host-key-changed text, the transport's own message).
+    pub async fn connect(target: &SshTarget, check: HostKeyCheck) -> Result<SshConnection, ConnectFailure> {
         let key = match &target.key_path {
             Some(key_path) => Some(
                 load_secret_key(expand_key_path(key_path), None)
@@ -156,11 +190,13 @@ impl SshSession {
             None => None,
         };
         let refusal = Arc::new(Mutex::new(None));
+        let (closed_sender, closed) = tokio::sync::watch::channel(None);
         let handler = ClientHandler {
             host: target.host.clone(),
             port: target.port,
             check,
             refusal: refusal.clone(),
+            closed: closed_sender,
         };
         let mut config = client::Config::default();
         config.keepalive_interval = Some(KEEPALIVE_INTERVAL);
@@ -173,7 +209,11 @@ impl SshSession {
                 Ok(handle) => handle,
                 Err(error) => {
                     let refused = refusal.lock().ok().and_then(|mut refusal| refusal.take());
-                    return Err(refused.unwrap_or_else(|| error.to_string()));
+                    let io_kind = match (&refused, &error) {
+                        (None, russh::Error::IO(io_error)) => Some(io_error.kind()),
+                        _ => None,
+                    };
+                    return Err(ConnectFailure { message: refused.unwrap_or_else(|| error.to_string()), io_kind });
                 }
             };
             let mut authenticated = false;
@@ -195,22 +235,57 @@ impl SshSession {
                 }
             }
             if !authenticated {
-                return Err("All configured authentication methods failed".to_string());
+                return Err(ConnectFailure::from("All configured authentication methods failed".to_string()));
             }
             Ok(handle)
         };
         let handle = tokio::time::timeout(CONNECT_TIMEOUT, login)
             .await
-            .map_err(|_| "Timed out while waiting for handshake".to_string())??;
+            .map_err(|_| ConnectFailure::from("Timed out while waiting for handshake".to_string()))??;
+        Ok(SshConnection { handle, closed })
+    }
 
-        let channel = handle.channel_open_session().await.map_err(|error| error.to_string())?;
+    /// Opens an SFTP subsystem channel on the connection.
+    pub async fn open_sftp(&self, config: russh_sftp::client::Config) -> Result<RawSftpSession, String> {
+        let channel = self.handle.channel_open_session().await.map_err(|error| error.to_string())?;
         channel.request_subsystem(true, "sftp").await.map_err(|error| error.to_string())?;
-        let sftp = RawSftpSession::new(channel.into_stream());
+        let sftp = RawSftpSession::new_with_config(channel.into_stream(), config);
         tokio::time::timeout(CONNECT_TIMEOUT, sftp.init())
             .await
             .map_err(|_| "Timed out while opening the SFTP channel".to_string())?
             .map_err(|error| error.to_string())?;
-        Ok(SshSession { handle, sftp })
+        Ok(sftp)
+    }
+
+    /// Tells when the connection is over, and why.
+    pub fn closed_signal(&self) -> ClosedSignal {
+        self.closed.clone()
+    }
+
+    /// True once the connection has dropped.
+    pub fn is_closed(&self) -> bool {
+        self.handle.is_closed()
+    }
+
+    /// Hangs up. Best effort.
+    pub async fn disconnect(&self) {
+        let _ = self.handle.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+    }
+}
+
+/// A connected, authenticated session with its SFTP channel open.
+pub struct SshSession {
+    handle: Handle<ClientHandler>,
+    sftp: RawSftpSession,
+}
+
+impl SshSession {
+    /// Connects, verifies the host key through `check`, logs in and opens the
+    /// SFTP subsystem (see [`SshConnection::connect`] for the errors).
+    pub async fn connect(target: &SshTarget, check: HostKeyCheck) -> Result<SshSession, String> {
+        let connection = SshConnection::connect(target, check).await.map_err(|failure| failure.message)?;
+        let sftp = connection.open_sftp(russh_sftp::client::Config::default()).await?;
+        Ok(SshSession { handle: connection.handle, sftp })
     }
 
     /// True once the connection has dropped (keepalives unanswered, the server

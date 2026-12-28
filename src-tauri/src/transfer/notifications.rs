@@ -41,6 +41,19 @@ impl BatchOutcome {
     ///
     /// Nothing recorded gives no notification.
     pub fn take_notifications(&mut self) -> Vec<(String, String)> {
-        todo!("BatchOutcome::take_notifications")
+        let completed = std::mem::take(&mut self.completed);
+        let failed = std::mem::take(&mut self.failed);
+        let mut notifications = Vec::new();
+        match completed.len() {
+            0 => {}
+            1 => notifications.push(("Transfer complete".to_string(), completed[0].clone())),
+            count => notifications.push(("Transfer complete".to_string(), format!("{count} files transferred"))),
+        }
+        match failed.len() {
+            0 => {}
+            1 => notifications.push(("Transfer failed".to_string(), failed[0].clone())),
+            count => notifications.push(("Transfer failed".to_string(), format!("{count} files failed"))),
+        }
+        notifications
     }
 }
