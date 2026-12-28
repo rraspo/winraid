@@ -1,0 +1,111 @@
+// @vitest-environment node
+//
+// The renderer listens on queue:updated and transfer:progress; this pins the
+// payloads the engine's events are forwarded as.
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+
+const { transferMock } = vi.hoisted(() => ({ transferMock: vi.fn() }))
+
+vi.mock('../queue.js', () => ({
+  getNextPending: vi.fn(), updateJob: vi.fn(), listJobs: vi.fn(() => []), removeJob: vi.fn(),
+  STATUS: { PENDING: 'PENDING', TRANSFERRING: 'TRANSFERRING', DONE: 'DONE', ERROR: 'ERROR' },
+}))
+vi.mock('../config.js', () => ({ getConfig: vi.fn() }))
+vi.mock('../ipc-bridge.js', () => ({ init: vi.fn(), sendToRenderer: vi.fn(), notify: vi.fn() }))
+vi.mock('../logger.js', () => ({ log: vi.fn() }))
+vi.mock('../activity.js', () => ({ pushActivity: vi.fn() }))
+vi.mock('../folder-mode.js', () => ({
+  shouldPruneEmptyDirs: vi.fn(() => false),
+  deletesLocalAfterUpload: vi.fn(() => false),
+}))
+vi.mock('../backends/sftp.js', () => ({
+  createSftpBackend: vi.fn(() => ({ transfer: transferMock })),
+}))
+
+import { getNextPending, listJobs, removeJob, updateJob } from '../queue.js'
+import { getConfig } from '../config.js'
+import { sendToRenderer } from '../ipc-bridge.js'
+import { createAppTransferEngine } from './app-engine.js'
+
+const JOB = { id: 'job-1', srcPath: 'C:\\watch\\a.txt', filename: 'a.txt', relPath: 'a.txt', connectionId: 'conn-1' }
+
+describe('transfer engine events reach the renderer', () => {
+  let transfer
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    transfer = createAppTransferEngine()
+    getConfig.mockReturnValue({ connections: [{ id: 'conn-1', type: 'sftp', name: 'NAS', sftp: { remotePath: '/b' } }] })
+  })
+
+  afterEach(() => {
+    transfer.stop()
+    vi.useRealTimers()
+    vi.clearAllMocks()
+  })
+
+  it('sends started, progress and done on the channels the renderer listens to', async () => {
+    getNextPending.mockReturnValueOnce({ ...JOB }).mockReturnValue(null)
+    transferMock.mockImplementation(async (_job, onProgress) => {
+      onProgress(50, 100)
+      onProgress(100, 100)
+      return {}
+    })
+    transfer.start()
+    await vi.advanceTimersByTimeAsync(1000)
+
+    expect(sendToRenderer).toHaveBeenCalledWith('queue:updated', { type: 'updated', job: { ...JOB, status: 'TRANSFERRING', progress: 0 } })
+    expect(sendToRenderer).toHaveBeenCalledWith('transfer:progress', { jobId: 'job-1', percent: 50, bytesTransferred: 50, totalBytes: 100 })
+    expect(sendToRenderer).toHaveBeenCalledWith('transfer:progress', { jobId: 'job-1', percent: 100, bytesTransferred: 100, totalBytes: 100 })
+    expect(sendToRenderer).toHaveBeenCalledWith('queue:updated', { type: 'updated', job: { ...JOB, status: 'DONE', progress: 1 } })
+  })
+
+  it('sends a requeued job back as PENDING after a network failure', async () => {
+    getNextPending.mockReturnValueOnce({ ...JOB }).mockReturnValue(null)
+    transferMock.mockRejectedValue(Object.assign(new Error('reset'), { code: 'ECONNRESET' }))
+    transfer.start()
+    await vi.advanceTimersByTimeAsync(1000)
+
+    expect(sendToRenderer).toHaveBeenCalledWith('queue:updated', { type: 'updated', job: { ...JOB, status: 'PENDING', progress: 0 } })
+  })
+
+  it('cancelling a pending job removes it from the queue and tells the renderer', () => {
+    listJobs.mockReturnValue([{ ...JOB, status: 'PENDING' }])
+
+    expect(transfer.cancel('job-1')).toEqual({ ok: true })
+    expect(updateJob).toHaveBeenCalledWith('job-1', { status: 'ERROR', errorMsg: 'Cancelled' })
+    expect(removeJob).toHaveBeenCalledWith('job-1')
+    expect(sendToRenderer).toHaveBeenCalledWith('queue:updated', { type: 'removed', jobId: 'job-1' })
+  })
+
+  it('cancelling a running job marks it ERROR "Cancelled" and tells the renderer', () => {
+    listJobs.mockReturnValue([{ ...JOB, status: 'TRANSFERRING' }])
+
+    expect(transfer.cancel('job-1')).toEqual({ ok: true })
+    expect(removeJob).not.toHaveBeenCalled()
+    expect(sendToRenderer).toHaveBeenCalledWith('queue:updated', {
+      type: 'updated',
+      job: { ...JOB, status: 'ERROR', errorMsg: 'Cancelled' },
+    })
+  })
+
+  it('reports an unknown job without touching the queue', () => {
+    listJobs.mockReturnValue([])
+
+    expect(transfer.cancel('nope')).toEqual({ ok: false, error: 'job not found' })
+    expect(updateJob).not.toHaveBeenCalled()
+    expect(sendToRenderer).not.toHaveBeenCalled()
+  })
+
+  it('stops delivering to a listener that unsubscribed', async () => {
+    getNextPending.mockReturnValueOnce({ ...JOB }).mockReturnValue(null)
+    transferMock.mockResolvedValue({})
+    const seen = vi.fn()
+    const unsubscribe = transfer.on('started', seen)
+    unsubscribe()
+    transfer.start()
+    await vi.advanceTimersByTimeAsync(1000)
+
+    expect(seen).not.toHaveBeenCalled()
+  })
+})

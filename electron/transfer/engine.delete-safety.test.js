@@ -11,35 +11,37 @@ const { unlinkMock, transferMock, readdirMock, rmdirMock } = vi.hoisted(() => ({
   rmdirMock: vi.fn(() => Promise.resolve()),
 }))
 
-vi.mock('./queue.js', () => ({
+vi.mock('../queue.js', () => ({
   getNextPending: vi.fn(),
   updateJob: vi.fn(),
   listJobs: vi.fn(() => []),
   STATUS: { PENDING: 'PENDING', TRANSFERRING: 'TRANSFERRING', DONE: 'DONE', ERROR: 'ERROR' },
 }))
-vi.mock('./config.js', () => ({ getConfig: vi.fn() }))
-vi.mock('./ipc-bridge.js', () => ({ init: vi.fn(), sendToRenderer: vi.fn(), notify: vi.fn() }))
-vi.mock('./logger.js', () => ({ log: vi.fn() }))
-vi.mock('./activity.js', () => ({ pushActivity: vi.fn() }))
-vi.mock('./activity-format.js', () => ({
+vi.mock('../config.js', () => ({ getConfig: vi.fn() }))
+vi.mock('../ipc-bridge.js', () => ({ init: vi.fn(), sendToRenderer: vi.fn(), notify: vi.fn() }))
+vi.mock('../logger.js', () => ({ log: vi.fn() }))
+vi.mock('../activity.js', () => ({ pushActivity: vi.fn() }))
+vi.mock('../activity-format.js', () => ({
   describeActivity: vi.fn(() => ({ title: 't', detail: 'd', nav: null })),
   failureTitle: vi.fn(() => 'failed'),
 }))
-vi.mock('./folder-mode.js', () => ({
+vi.mock('../folder-mode.js', () => ({
   shouldPruneEmptyDirs: vi.fn(() => false),
   deletesLocalAfterUpload: vi.fn((conn) => conn.operation === 'move' || conn.folderMode === 'mirror_clean'),
 }))
 vi.mock('fs/promises', () => ({ unlink: unlinkMock, readdir: readdirMock, rmdir: rmdirMock }))
-vi.mock('./backends/sftp.js', () => ({
+vi.mock('../backends/sftp.js', () => ({
   createSftpBackend: vi.fn(() => ({ transfer: transferMock })),
 }))
 
-import { getNextPending, listJobs } from './queue.js'
-import { getConfig } from './config.js'
-import { notify } from './ipc-bridge.js'
-import { pushActivity } from './activity.js'
-import { shouldPruneEmptyDirs } from './folder-mode.js'
-import { ensureWorkerRunning, stopWorker } from './worker.js'
+import { getNextPending, listJobs } from '../queue.js'
+import { getConfig } from '../config.js'
+import { notify } from '../ipc-bridge.js'
+import { pushActivity } from '../activity.js'
+import { shouldPruneEmptyDirs } from '../folder-mode.js'
+import { createAppTransferEngine } from './app-engine.js'
+
+const transfer = createAppTransferEngine()
 
 const JOB = {
   id: 'job-1',
@@ -71,7 +73,7 @@ async function runOneJob(connFields, transferResult, jobStoreOverrides = null, j
   transferMock.mockResolvedValue(transferResult)
   listJobs.mockReturnValue(jobStoreOverrides ? [{ ...JOB, ...jobStoreOverrides }] : [])
 
-  ensureWorkerRunning()
+  transfer.start()
   await vi.advanceTimersByTimeAsync(1000)
   expect(transferMock).toHaveBeenCalledTimes(1)
 }
@@ -82,7 +84,7 @@ describe('worker delete safety', () => {
   })
 
   afterEach(() => {
-    stopWorker()
+    transfer.stop()
     vi.useRealTimers()
     vi.clearAllMocks()
   })
@@ -119,7 +121,7 @@ describe('worker delete safety — cancelled while the transfer was in flight', 
   })
 
   afterEach(() => {
-    stopWorker()
+    transfer.stop()
     vi.useRealTimers()
     vi.clearAllMocks()
   })

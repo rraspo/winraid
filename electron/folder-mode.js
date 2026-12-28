@@ -1,5 +1,5 @@
 // Folder-mode decision helpers. Kept dependency-free so they can be unit
-// tested in isolation (worker.js imports Electron main and is not importable
+// tested in isolation (the transfer engine imports Electron main and is not importable
 // under Vitest).
 
 /**

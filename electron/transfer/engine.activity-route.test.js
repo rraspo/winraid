@@ -6,29 +6,31 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
 const { transferMock } = vi.hoisted(() => ({ transferMock: vi.fn() }))
 
-vi.mock('./queue.js', () => ({
+vi.mock('../queue.js', () => ({
   getNextPending: vi.fn(),
   updateJob: vi.fn(),
   listJobs: vi.fn(() => []),
   STATUS: { PENDING: 'PENDING', TRANSFERRING: 'TRANSFERRING', DONE: 'DONE', ERROR: 'ERROR' },
 }))
-vi.mock('./config.js', () => ({ getConfig: vi.fn() }))
-vi.mock('./ipc-bridge.js', () => ({ init: vi.fn(), sendToRenderer: vi.fn(), notify: vi.fn() }))
-vi.mock('./logger.js', () => ({ log: vi.fn() }))
-vi.mock('./activity.js', () => ({ pushActivity: vi.fn() }))
-vi.mock('./folder-mode.js', () => ({
+vi.mock('../config.js', () => ({ getConfig: vi.fn() }))
+vi.mock('../ipc-bridge.js', () => ({ init: vi.fn(), sendToRenderer: vi.fn(), notify: vi.fn() }))
+vi.mock('../logger.js', () => ({ log: vi.fn() }))
+vi.mock('../activity.js', () => ({ pushActivity: vi.fn() }))
+vi.mock('../folder-mode.js', () => ({
   shouldPruneEmptyDirs: vi.fn(() => false),
   deletesLocalAfterUpload: vi.fn((conn) => conn.operation === 'move'),
 }))
 vi.mock('fs/promises', () => ({ unlink: vi.fn(() => Promise.resolve()) }))
-vi.mock('./backends/sftp.js', () => ({
+vi.mock('../backends/sftp.js', () => ({
   createSftpBackend: vi.fn(() => ({ transfer: transferMock })),
 }))
 
-import { getNextPending } from './queue.js'
-import { getConfig } from './config.js'
-import { pushActivity } from './activity.js'
-import { ensureWorkerRunning, stopWorker } from './worker.js'
+import { getNextPending } from '../queue.js'
+import { getConfig } from '../config.js'
+import { pushActivity } from '../activity.js'
+import { createAppTransferEngine } from './app-engine.js'
+
+const transfer = createAppTransferEngine()
 
 async function runOneJob(job, operation) {
   getConfig.mockReturnValue({
@@ -37,7 +39,7 @@ async function runOneJob(job, operation) {
   getNextPending.mockReturnValueOnce({ id: 'job-1', connectionId: 'conn-1', ...job }).mockReturnValue(null)
   transferMock.mockResolvedValue({})
 
-  ensureWorkerRunning()
+  transfer.start()
   await vi.advanceTimersByTimeAsync(1000)
   expect(transferMock).toHaveBeenCalledTimes(1)
   return pushActivity.mock.calls.map(([entry]) => entry).find((entry) => entry.level === 'info')
@@ -49,7 +51,7 @@ describe('upload activity route', () => {
   })
 
   afterEach(() => {
-    stopWorker()
+    transfer.stop()
     vi.useRealTimers()
     vi.clearAllMocks()
   })

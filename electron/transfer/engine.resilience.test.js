@@ -6,30 +6,30 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
 const { transferMock } = vi.hoisted(() => ({ transferMock: vi.fn() }))
 
-vi.mock('./queue.js',  () => ({ getNextPending: vi.fn(), updateJob: vi.fn(), listJobs: vi.fn(() => []), STATUS: { PENDING: 'PENDING', TRANSFERRING: 'TRANSFERRING', DONE: 'DONE', ERROR: 'ERROR' } }))
-vi.mock('./config.js', () => ({ getConfig: vi.fn() }))
-vi.mock('./ipc-bridge.js', () => ({ init: vi.fn(), sendToRenderer: vi.fn(), notify: vi.fn() }))
-vi.mock('./logger.js', () => ({ log: vi.fn() }))
-vi.mock('./activity.js', () => ({ pushActivity: vi.fn() }))
-vi.mock('./activity-format.js', () => ({
+vi.mock('../queue.js',  () => ({ getNextPending: vi.fn(), updateJob: vi.fn(), listJobs: vi.fn(() => []), STATUS: { PENDING: 'PENDING', TRANSFERRING: 'TRANSFERRING', DONE: 'DONE', ERROR: 'ERROR' } }))
+vi.mock('../config.js', () => ({ getConfig: vi.fn() }))
+vi.mock('../ipc-bridge.js', () => ({ init: vi.fn(), sendToRenderer: vi.fn(), notify: vi.fn() }))
+vi.mock('../logger.js', () => ({ log: vi.fn() }))
+vi.mock('../activity.js', () => ({ pushActivity: vi.fn() }))
+vi.mock('../activity-format.js', () => ({
   describeActivity: vi.fn(() => ({ title: 't', detail: 'd', nav: null })),
   failureTitle: vi.fn(() => 'failed'),
 }))
-vi.mock('./folder-mode.js', () => ({
+vi.mock('../folder-mode.js', () => ({
   shouldPruneEmptyDirs: vi.fn(() => false),
   deletesLocalAfterUpload: vi.fn(() => false),
 }))
-vi.mock('./local-delete.js', () => ({ deleteLocalFile: vi.fn() }))
-vi.mock('./backends/sftp.js', () => ({
+vi.mock('../local-delete.js', () => ({ deleteLocalFile: vi.fn() }))
+vi.mock('../backends/sftp.js', () => ({
   createSftpBackend: vi.fn(() => ({ transfer: transferMock })),
 }))
 
-import { getNextPending, updateJob } from './queue.js'
-import { getConfig } from './config.js'
-import { notify } from './ipc-bridge.js'
-import {
-  ensureWorkerRunning, stopWorker, resumeWorker, interruptTransfer,
-} from './worker.js'
+import { getNextPending, updateJob } from '../queue.js'
+import { getConfig } from '../config.js'
+import { notify } from '../ipc-bridge.js'
+import { createAppTransferEngine } from './app-engine.js'
+
+const transfer = createAppTransferEngine()
 
 const JOB = { id: 'job-1', srcPath: 'C:\\watch\\a.mkv', filename: 'a.mkv', relPath: 'a.mkv', connectionId: 'conn-1' }
 
@@ -41,13 +41,13 @@ const statusesWritten = () => updateJob.mock.calls.map(([, patch]) => patch.stat
 
 beforeEach(() => {
   vi.useFakeTimers()
-  resumeWorker()
-  interruptTransfer('test reset')   // clears any backoff a previous test left behind
+  transfer.resume()
+  transfer.interrupt('test reset')   // clears any backoff a previous test left behind
   getConfig.mockReturnValue({ connections: [{ id: 'conn-1', type: 'sftp', name: 'NAS', sftp: { remotePath: '/b' } }] })
 })
 
 afterEach(() => {
-  stopWorker()
+  transfer.stop()
   vi.useRealTimers()
   vi.clearAllMocks()
 })
@@ -63,7 +63,7 @@ describe('worker — transfers interrupted by the network', () => {
       getNextPending.mockReturnValueOnce({ ...JOB }).mockReturnValue(null)
       transferMock.mockRejectedValueOnce(err)
 
-      ensureWorkerRunning()
+      transfer.start()
       await vi.advanceTimersByTimeAsync(1000)
 
       expect(statusesWritten()).toEqual(['TRANSFERRING', 'PENDING'])
@@ -75,7 +75,7 @@ describe('worker — transfers interrupted by the network', () => {
     getNextPending.mockReturnValueOnce({ ...JOB }).mockReturnValue(null)
     transferMock.mockRejectedValueOnce(new Error('Permission denied'))
 
-    ensureWorkerRunning()
+    transfer.start()
     await vi.advanceTimersByTimeAsync(1000)
 
     expect(statusesWritten()).toEqual(['TRANSFERRING', 'ERROR'])
@@ -85,7 +85,7 @@ describe('worker — transfers interrupted by the network', () => {
     getNextPending.mockReturnValue({ ...JOB })
     transferMock.mockRejectedValue(networkError('ECONNREFUSED'))
 
-    ensureWorkerRunning()
+    transfer.start()
     await vi.advanceTimersByTimeAsync(1000)
     expect(transferMock).toHaveBeenCalledTimes(1)
 
@@ -108,11 +108,11 @@ describe('worker — transfers interrupted by the network', () => {
       })
       .mockResolvedValueOnce({})
 
-    ensureWorkerRunning()
+    transfer.start()
     await vi.advanceTimersByTimeAsync(1000)
     expect(signal.aborted).toBe(false)
 
-    interruptTransfer('system resumed from sleep')
+    transfer.interrupt('system resumed from sleep')
     await vi.advanceTimersByTimeAsync(1000)
 
     expect(signal.aborted).toBe(true)

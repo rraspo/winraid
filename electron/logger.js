@@ -1,7 +1,7 @@
 /**
  * Structured log bridge.
  *
- * worker.js / watcher.js import { log } from './logger.js'
+ * the transfer engine / watcher.js import { log } from './logger.js'
  * main.js calls initLogger(sendFn) once the window is ready.
  *
  * Each session's logs are appended to a dated file:

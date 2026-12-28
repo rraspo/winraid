@@ -57,6 +57,7 @@ import { NAS_STREAM_PRIVILEGES, withCors, preflightResponse } from './nas-stream
 import { init as initIpcBridge, sendToRenderer as sendToMainWindow, notify } from './ipc-bridge.js'
 import * as watcher from './watcher.js'
 import * as queue from './queue.js'
+import { createAppTransferEngine } from './transfer/app-engine.js'
 import { deletesLocalAfterUpload } from './folder-mode.js'
 import { wireTrayEvents } from './tray-events.js'
 import { watchableConnections } from './watchable.js'
@@ -106,6 +107,9 @@ if (!app.requestSingleInstanceLock()) {
 let mainWindow  = null
 let tray        = null
 let isQuitting  = false  // set before app.quit() so the close handler lets the window close instead of hiding to tray
+// The transfer engine; this file only wires it (start/stop/pause/resume/interrupt/cancel).
+const transferEngine = createAppTransferEngine()
+
 let _backupCurrentToken = null  // per-run cancellation token for backup:run
 let _backupCurrentConn  = null  // active SSH Client during backup:run — used to interrupt fastGet
 
@@ -888,8 +892,7 @@ function registerIPC() {
     // Kick the worker for any PENDING jobs that were skipped by hasActiveJob
     const q = queue
     if (q.listJobs().some((j) => j.status === 'PENDING')) {
-      const { ensureWorkerRunning } = await import('./worker.js')
-      ensureWorkerRunning()
+      transferEngine.start()
     }
     return { ok: true }
   })
@@ -912,23 +915,20 @@ function registerIPC() {
   })
 
   // Soft pause -- leaves the interval running but stops dequeuing.
-  // Called alongside watcher:pause-all (which does a hard stop via stopWorker)
+  // Called alongside watcher:pause-all (which does a hard stop via transferEngine.stop)
   // so that the queue resumes correctly when watcher:resume-all restarts the interval.
   ipcMain.handle('queue:pause', async () => {
-    const { pauseWorker } = await import('./worker.js')
-    pauseWorker()
+    transferEngine.pause()
   })
 
   ipcMain.handle('queue:resume', async () => {
-    const { resumeWorker } = await import('./worker.js')
-    resumeWorker()
+    transferEngine.resume()
   })
 
   ipcMain.handle('watcher:pause-all', async () => {
     const w = watcher
     w.stopAllWatchers()
-    const { stopWorker } = await import('./worker.js')
-    stopWorker()
+    transferEngine.stop()
     sendToRenderer('watcher:status', w.listWatcherStates())
     return { ok: true }
   })
@@ -957,8 +957,7 @@ function registerIPC() {
     const started = new Set(startable.map((conn) => conn.id))
     const { setConfig } = await import('./config.js')
     setConfig('stoppedWatchers', (cfg.stoppedWatchers ?? []).filter((id) => !started.has(id)))
-    const { ensureWorkerRunning } = await import('./worker.js')
-    ensureWorkerRunning()
+    transferEngine.start()
     sendToRenderer('watcher:status', w.listWatcherStates())
     return { ok: true, started: startable.map((c) => c.id), blocked }
   })
@@ -1037,27 +1036,7 @@ function registerIPC() {
     return { removed: removedIds.length }
   })
 
-  ipcMain.handle('queue:cancel', async (_e, jobId) => {
-    const q = queue
-    const jobs = q.listJobs()
-    const job = jobs.find((j) => j.id === jobId)
-    if (!job) return { ok: false, error: 'job not found' }
-
-    if (job.status === q.STATUS.PENDING) {
-      // Remove the job from the queue entirely.
-      q.updateJob(jobId, { status: q.STATUS.ERROR, errorMsg: 'Cancelled' })
-      q.removeJob(jobId)
-      sendToRenderer('queue:updated', { type: 'removed', jobId })
-    } else if (job.status === q.STATUS.TRANSFERRING) {
-      // No active transfer abort mechanism — mark ERROR as best-effort cancel.
-      q.updateJob(jobId, { status: q.STATUS.ERROR, errorMsg: 'Cancelled' })
-      sendToRenderer('queue:updated', {
-        type: 'updated',
-        job: { ...job, status: q.STATUS.ERROR, errorMsg: 'Cancelled' },
-      })
-    }
-    return { ok: true }
-  })
+  ipcMain.handle('queue:cancel', async (_e, jobId) => transferEngine.cancel(jobId))
 
   ipcMain.handle('queue:enqueue-batch', async (_e, connectionId, localFolder, relPaths) => {
     if (typeof connectionId !== 'string' || !connectionId.trim()) {
@@ -1081,8 +1060,7 @@ function registerIPC() {
       sendToRenderer('queue:updated', { type: 'added', jobId })
     }
     try {
-      const { ensureWorkerRunning } = await import('./worker.js')
-      ensureWorkerRunning()
+      transferEngine.start()
     } catch { /* worker may already be running */ }
     return { ok: true, count: relPaths.length }
   })
@@ -1158,9 +1136,8 @@ function registerIPC() {
     }
 
     try {
-      const { ensureWorkerRunning, isWorkerRunning } = await import('./worker.js')
-      const wasRunning = isWorkerRunning()
-      ensureWorkerRunning()
+      const wasRunning = transferEngine.isRunning()
+      transferEngine.start()
       log('info', `drop-upload: ${count} job(s) queued — worker was ${wasRunning ? 'already running' : 'started now'}`)
     } catch (err) {
       log('warn', `drop-upload: worker start failed: ${err.message}`)
@@ -3194,8 +3171,7 @@ function makeFileDetectedCallback(connectionId) {
     sendToRenderer('queue:updated', { type: 'added', jobId })
 
     try {
-      const { ensureWorkerRunning } = await import('./worker.js')
-      ensureWorkerRunning()
+      transferEngine.start()
     } catch { /* worker may already be running */ }
   }
 }
@@ -4000,8 +3976,7 @@ app.whenReady().then(async () => {
     }
     // Sleep kills the connection an upload was using without anything noticing;
     // restart it at once rather than wait for keepalives to time it out.
-    const { interruptTransfer } = await import('./worker.js')
-    interruptTransfer('system resumed from sleep')
+    transferEngine.interrupt('system resumed from sleep')
   })
 
   // Auto-start watchers for all configured connections that have a local folder
@@ -4026,12 +4001,11 @@ app.whenReady().then(async () => {
     sendToRenderer('watcher:status', w.listWatcherStates())
 
     // Kick the worker in case there are PENDING jobs left from a previous session.
-    // onFileDetected only calls ensureWorkerRunning for newly detected files, so
+    // onFileDetected only starts the engine for newly detected files, so
     // jobs that were already PENDING when the app restarted would otherwise sit idle.
     const q = queue
     if (q.listJobs().some((j) => j.status === 'PENDING')) {
-      const { ensureWorkerRunning } = await import('./worker.js')
-      ensureWorkerRunning()
+      transferEngine.start()
     }
   } catch { /* config not set — watchers will not auto-start */ }
 })

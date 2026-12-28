@@ -1,6 +1,6 @@
 // Pure mapping from a user-facing operation to its activity display + navigation.
 // Dependency-free so the wording and nav-target logic are unit-testable and
-// shared by main.js and worker.js. `level` is NOT decided here — the call site
+// shared by main.js and the transfer engine. `level` is NOT decided here — the call site
 // sets it from the outcome (info on success, error on failure, warn for
 // verify-missing) and forces nav:null on failure.
 

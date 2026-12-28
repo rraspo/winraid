@@ -1,0 +1,38 @@
+import * as queue from '../queue.js'
+import { getConfig } from '../config.js'
+import { sendToRenderer, notify } from '../ipc-bridge.js'
+import { log } from '../logger.js'
+import { pushActivity } from '../activity.js'
+import { createTransferEngine } from './engine.js'
+import { createBackend } from './create-backend.js'
+
+/**
+ * The transfer engine wired to the app: the real queue, config, notifier,
+ * activity feed and backends, with its events forwarded to the renderer on
+ * the channels it listens to (queue:updated, transfer:progress).
+ */
+export function createAppTransferEngine() {
+  const engine = createTransferEngine({
+    queue,
+    getConnection: (connectionId) => {
+      if (!connectionId) return null
+      return (getConfig().connections ?? []).find((connection) => connection.id === connectionId) ?? null
+    },
+    createBackend,
+    notify,
+    activity: pushActivity,
+    log,
+  })
+
+  const updated = ({ job }) => sendToRenderer('queue:updated', { type: 'updated', job })
+  for (const event of ['started', 'done', 'skipped', 'conflict', 'failed', 'requeued']) {
+    engine.on(event, updated)
+  }
+  engine.on('progress', (progress) => sendToRenderer('transfer:progress', progress))
+  engine.on('cancelled', (cancelled) => {
+    if (cancelled.removed) sendToRenderer('queue:updated', { type: 'removed', jobId: cancelled.jobId })
+    else updated(cancelled)
+  })
+
+  return engine
+}

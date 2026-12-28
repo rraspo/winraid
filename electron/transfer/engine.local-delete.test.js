@@ -11,33 +11,35 @@ const { unlinkMock, transferMock, deleteLocalFileMock, logMock } = vi.hoisted(()
   logMock: vi.fn(),
 }))
 
-vi.mock('./queue.js', () => ({
+vi.mock('../queue.js', () => ({
   getNextPending: vi.fn(),
   updateJob: vi.fn(),
   listJobs: vi.fn(() => []),
   STATUS: { PENDING: 'PENDING', TRANSFERRING: 'TRANSFERRING', DONE: 'DONE', ERROR: 'ERROR' },
 }))
-vi.mock('./config.js', () => ({ getConfig: vi.fn() }))
-vi.mock('./ipc-bridge.js', () => ({ init: vi.fn(), sendToRenderer: vi.fn(), notify: vi.fn() }))
-vi.mock('./logger.js', () => ({ log: logMock }))
-vi.mock('./activity.js', () => ({ pushActivity: vi.fn() }))
-vi.mock('./activity-format.js', () => ({
+vi.mock('../config.js', () => ({ getConfig: vi.fn() }))
+vi.mock('../ipc-bridge.js', () => ({ init: vi.fn(), sendToRenderer: vi.fn(), notify: vi.fn() }))
+vi.mock('../logger.js', () => ({ log: logMock }))
+vi.mock('../activity.js', () => ({ pushActivity: vi.fn() }))
+vi.mock('../activity-format.js', () => ({
   describeActivity: vi.fn(() => ({ title: 't', detail: 'd', nav: null })),
   failureTitle: vi.fn(() => 'failed'),
 }))
-vi.mock('./folder-mode.js', () => ({
+vi.mock('../folder-mode.js', () => ({
   shouldPruneEmptyDirs: vi.fn(() => false),
   deletesLocalAfterUpload: vi.fn((conn) => conn.operation === 'move' || conn.folderMode === 'mirror_clean'),
 }))
 vi.mock('fs/promises', () => ({ unlink: unlinkMock }))
-vi.mock('./local-delete.js', () => ({ deleteLocalFile: deleteLocalFileMock }))
-vi.mock('./backends/sftp.js', () => ({
+vi.mock('../local-delete.js', () => ({ deleteLocalFile: deleteLocalFileMock }))
+vi.mock('../backends/sftp.js', () => ({
   createSftpBackend: vi.fn(() => ({ transfer: transferMock })),
 }))
 
-import { getNextPending } from './queue.js'
-import { getConfig } from './config.js'
-import { ensureWorkerRunning, stopWorker } from './worker.js'
+import { getNextPending } from '../queue.js'
+import { getConfig } from '../config.js'
+import { createAppTransferEngine } from './app-engine.js'
+
+const transfer = createAppTransferEngine()
 
 const JOB = {
   id: 'job-1',
@@ -62,7 +64,7 @@ async function runMoveJob(deleteResult) {
   transferMock.mockResolvedValue({})
   deleteLocalFileMock.mockResolvedValue(deleteResult)
 
-  ensureWorkerRunning()
+  transfer.start()
   await vi.advanceTimersByTimeAsync(1000)
   expect(transferMock).toHaveBeenCalledTimes(1)
 }
@@ -73,7 +75,7 @@ describe('worker delete-local routes through deleteLocalFile', () => {
   })
 
   afterEach(() => {
-    stopWorker()
+    transfer.stop()
     vi.useRealTimers()
     vi.clearAllMocks()
   })
