@@ -21,7 +21,7 @@
 //  Queue and scheduling
 //   R1  Jobs start oldest first; a job that fails does not block the next.
 //   R2  Nothing is dequeued before start, after stop, or while paused. Pause
-//       and stop never abort the transfer already running; it finishes.
+//       and stop never abort the transfers already running; they finish.
 //       Starting twice is the same as starting once.
 //   R3  A job moves PENDING -> TRANSFERRING -> DONE (progress 1) or ERROR
 //       (errorMsg set). Progress is reported while it runs; the renderer feed
@@ -75,13 +75,14 @@
 //
 //  Failure handling
 //   R15 Network errors do not fail a job; it goes back to PENDING (progress 0)
-//       and the whole queue waits: 5 s, doubling per consecutive failure, up
-//       to 60 s. Network = codes ABORT_ERR ECONNRESET ECONNREFUSED ECONNABORTED
+//       and every job of that configured connection waits: 5 s, doubling per
+//       consecutive failure, up to 60 s. Other connections' jobs go on. Network = codes ABORT_ERR ECONNRESET ECONNREFUSED ECONNABORTED
 //       ETIMEDOUT EPIPE EHOSTUNREACH EHOSTDOWN ENETUNREACH ENETDOWN ENOTFOUND
 //       EAI_AGAIN, or messages "Keepalive timeout", "Timed out while waiting
 //       for handshake", "No response from server", "Not connected",
 //       "Connection lost", "Channel open failure".
-//   R16 A completed transfer (including a skip) resets the backoff.
+//   R16 A completed transfer (including a skip) resets that connection's
+//       backoff.
 //   R17 interrupt() (the PC woke from sleep): resets the backoff; if a
 //       transfer is running it is aborted and requeued without any wait and
 //       retried at once. Idle, it only resets the backoff.
@@ -110,6 +111,12 @@
 //       connection, even when the close reaches no pending request (an SFTP
 //       reply that never comes must not hang the queue). A connection closed while idle is replaced on the next job
 //       without failing or requeueing it.
+//   R25 The queue drains back to back: when a job ends or one is enqueued the
+//       next starts at once, with no poll gap.
+//   R26 Up to N jobs run at once (config transferConcurrency, default 4,
+//       clamped to 1..8), sharing the connection; each reports its own
+//       progress. Two jobs that land on the same remote path never run at
+//       once. Cancelling one leaves the others running.
 //   R24 An authentication failure makes one connection attempt and fails every
 //       PENDING job of that configured connection with "Authentication
 //       failed" (a wrong password must not be tried once per file: the NAS may
@@ -120,9 +127,6 @@
 //   Q3  ECONNREFUSED is a network error: a refused connection never fails a
 //       job, it is retried forever with backoff ("Connection refused" in the
 //       error mapping is unreachable).
-//   Q4  The backoff is global and the oldest PENDING job is always picked, so
-//       one unreachable connection starves the jobs of every other connection
-//       for as long as it keeps failing.
 //   Q5  Same-size is the only integrity check: a different file of equal size
 //       counts as already transferred on a copy connection.
 
@@ -848,24 +852,22 @@ describe('backoff', () => {
     await engine.until(() => engine.job(next).status === 'DONE', { polls: 4 })
   })
 
-  // CURRENT BEHAVIOUR, questionable: the oldest PENDING job is always picked,
-  // and the wait is global, so a job whose NAS is down starves the jobs of
-  // every other connection for as long as it keeps failing.
-  it('lets one unreachable connection starve the jobs of the others', async () => {
+  it('backs off only the unreachable connection; the others keep transferring', async () => {
     const engine = await boot({ connections: [] })
     engine.config.connections.push(
       { id: 'conn-1', type: 'sftp', name: 'Atlas', localFolder: engine.watchDir, sftp: { host: 'nas.local', port: 22, username: 'u', password: 'p', remotePath: REMOTE } },
       { id: 'conn-2', type: 'sftp', name: 'Backup', sftp: { host: 'other.local', port: 22, username: 'u', password: 'p', remotePath: '/b' } },
     )
     engine.nas.connectError = (cfg) => (cfg.host === 'nas.local' ? error('ECONNRESET') : null)
-    engine.enqueue(engine.localFile('a.mkv'), { relPath: 'a.mkv', connectionId: 'conn-1' })
+    const stuck = engine.enqueue(engine.localFile('a.mkv'), { relPath: 'a.mkv', connectionId: 'conn-1' })
     const other = engine.enqueue(engine.localFile('b.mkv'), { relPath: 'b.mkv', connectionId: 'conn-2' })
     engine.start()
     await engine.runFor(40_000)
 
-    expect(engine.job(other).status).toBe('PENDING')
-    expect(engine.nas.connects.some((connect) => connect.cfg.host === 'other.local')).toBe(false)
+    expect(engine.job(other).status).toBe('DONE')
+    expect(engine.job(stuck).status).toBe('PENDING')
   })
+
 
   it('interrupt() clears the wait so the retry happens on the next poll', async () => {
     const engine = await boot()
@@ -1236,5 +1238,162 @@ describe('the SSH connection', () => {
     const next = engine.enqueue(engine.localFile('b.mkv'), { relPath: 'b.mkv' })
     await engine.until(() => engine.job(next).status === 'DONE', { polls: 4 })
     expect(engine.nas.connects).toHaveLength(2)
+  })
+})
+
+// ---------------------------------------------------------------------------
+describe('draining and running several transfers at once', () => {
+  it('drains a full queue back to back, with no poll between jobs', async () => {
+    const engine = await boot()
+    const ids = Array.from({ length: 12 }, (_, index) => engine.enqueue(engine.localFile(`f${index}.mkv`), { relPath: `f${index}.mkv` }))
+    engine.start()
+    await engine.until(() => ids.every((id) => engine.job(id).status === 'DONE'), { polls: 1 })
+    expect(engine.nas.putCalls).toHaveLength(12)
+  })
+
+  it('starts a job enqueued while idle at once', async () => {
+    const engine = await boot()
+    engine.start()
+    await engine.runFor(2_000)
+    const id = engine.enqueue(engine.localFile('late.mkv'), { relPath: 'late.mkv' })
+    await engine.until(() => engine.job(id).status === 'DONE', { polls: 1 })
+  })
+
+  it('runs four transfers at once by default and starts the fifth when one ends', async () => {
+    const engine = await boot()
+    const holds = Array.from({ length: 5 }, () => engine.nas.holdNext())
+    const ids = Array.from({ length: 5 }, (_, index) => engine.enqueue(engine.localFile(`p${index}.mkv`), { relPath: `p${index}.mkv` }))
+    engine.start()
+    await engine.until(() => engine.eventsOf('started').length === 4, { polls: 2 })
+    await engine.runFor(2 * POLL)
+    expect(engine.eventsOf('started')).toHaveLength(4)
+    expect(engine.job(ids[4]).status).toBe('PENDING')
+    expect(engine.nas.connects).toHaveLength(1)
+
+    holds[0].release()
+    await engine.until(() => engine.eventsOf('started').length === 5, { polls: 2 })
+    holds.slice(1).forEach((hold) => hold.release())
+    await engine.drain()
+    expect(ids.map((id) => engine.job(id).status)).toEqual(['DONE', 'DONE', 'DONE', 'DONE', 'DONE'])
+  })
+
+  it.each([
+    [1, 1], [2, 2], [8, 8], [20, 8], [0, 1], [-3, 1], ['many', 4],
+  ])('with transferConcurrency %s runs %s at once', async (setting, expected) => {
+    const engine = await boot()
+    engine.config.transferConcurrency = setting
+    const holds = Array.from({ length: 10 }, () => engine.nas.holdNext())
+    Array.from({ length: 10 }, (_, index) => engine.enqueue(engine.localFile(`s${index}.mkv`), { relPath: `s${index}.mkv` }))
+    engine.start()
+    await engine.runFor(3 * POLL)
+    expect(engine.eventsOf('started')).toHaveLength(expected)
+    holds.forEach((hold) => hold.release())
+    await engine.drain()
+  })
+
+  it('reports the progress of each job under its own id', async () => {
+    const engine = await boot()
+    const ids = ['a', 'b', 'c'].map((name) => engine.enqueue(engine.localFile(`${name}.mkv`), { relPath: `${name}.mkv` }))
+    engine.start()
+    await engine.drain()
+    for (const id of ids) {
+      expect(engine.eventsOf('progress').filter((event) => event.jobId === id).at(-1)).toMatchObject({ percent: 100, totalBytes: 1000 })
+    }
+  })
+
+  it('never runs two jobs for the same remote path at once', async () => {
+    const engine = await boot()
+    const hold = engine.nas.holdNext()
+    const first = engine.enqueue(engine.localFile('same.mkv', 'a'.repeat(500)), { relPath: 'same.mkv' })
+    const second = engine.enqueue(engine.localFile('sub/same.mkv', 'b'.repeat(700)), { relPath: 'same.mkv' })
+    const other = engine.enqueue(engine.localFile('other.mkv'), { relPath: 'other.mkv' })
+    engine.start()
+    await engine.until(() => engine.job(other).status === 'DONE', { polls: 2 })
+    expect(engine.job(first).status).toBe('TRANSFERRING')
+    expect(engine.job(second).status).toBe('PENDING')
+
+    hold.release()
+    await engine.drain()
+    expect(engine.job(second).status).toBe('DONE')
+    expect(engine.nas.file(`${REMOTE}/same.mkv`).size).toBe(700)
+  })
+
+  it('pause stops new jobs and lets every running one finish', async () => {
+    const engine = await boot()
+    const holds = Array.from({ length: 3 }, () => engine.nas.holdNext())
+    const ids = Array.from({ length: 6 }, (_, index) => engine.enqueue(engine.localFile(`q${index}.mkv`), { relPath: `q${index}.mkv` }))
+    engine.config.transferConcurrency = 3
+    engine.start()
+    await engine.until(() => engine.eventsOf('started').length === 3, { polls: 2 })
+    engine.pause()
+    holds.forEach((hold) => hold.release())
+    await engine.runFor(5_000)
+
+    expect(ids.slice(0, 3).map((id) => engine.job(id).status)).toEqual(['DONE', 'DONE', 'DONE'])
+    expect(ids.slice(3).map((id) => engine.job(id).status)).toEqual(['PENDING', 'PENDING', 'PENDING'])
+    engine.resume()
+    await engine.drain()
+    expect(engine.jobs().every((job) => job.status === 'DONE')).toBe(true)
+  })
+
+  it('cancelling one running job leaves the others running', async () => {
+    const engine = await boot()
+    const holds = Array.from({ length: 3 }, () => engine.nas.holdNext())
+    const ids = Array.from({ length: 3 }, (_, index) => engine.enqueue(engine.localFile(`k${index}.mkv`), { relPath: `k${index}.mkv` }))
+    engine.start()
+    await engine.until(() => engine.eventsOf('started').length === 3, { polls: 2 })
+    engine.cancel(ids[1])
+    await engine.runFor(2 * POLL)
+    expect(engine.job(ids[1])).toMatchObject({ status: 'ERROR', errorMsg: 'Cancelled' })
+    expect(engine.job(ids[0]).status).toBe('TRANSFERRING')
+    expect(engine.job(ids[2]).status).toBe('TRANSFERRING')
+
+    holds[0].release()
+    holds[2].release()
+    await engine.drain()
+    expect(engine.job(ids[0]).status).toBe('DONE')
+    expect(engine.job(ids[2]).status).toBe('DONE')
+  })
+
+  it('deletes each moved source only after its own upload completed', async () => {
+    const engine = await boot({ connection: MOVE })
+    const holdSlow = engine.nas.holdNext()
+    const slow = engine.localFile('slow.mkv', BODY)
+    const fast = engine.localFile('fast.mkv', BODY)
+    engine.enqueue(slow, { relPath: 'slow.mkv' })
+    const fastId = engine.enqueue(fast, { relPath: 'fast.mkv' })
+    engine.start()
+    await engine.until(() => engine.job(fastId).status === 'DONE', { polls: 2 })
+    await engine.runFor(POLL)
+
+    expect(engine.localExists(fast)).toBe(false)
+    expect(engine.localExists(slow)).toBe(true)
+    holdSlow.release()
+    await engine.drain()
+    expect(engine.localExists(slow)).toBe(false)
+  })
+
+  it('backs every worker of a failing connection off together instead of each retrying', async () => {
+    const engine = await boot()
+    engine.nas.connectError = error('ECONNRESET')
+    Array.from({ length: 6 }, (_, index) => engine.enqueue(engine.localFile(`b${index}.mkv`), { relPath: `b${index}.mkv` }))
+    engine.start()
+    await engine.runFor(4_000)
+    expect(engine.nas.connects).toHaveLength(1)
+    await engine.runFor(3_000)
+    expect(engine.nas.connects).toHaveLength(2)
+  })
+
+  it('recovers every job when the shared connection drops under several transfers', async () => {
+    const engine = await boot()
+    Array.from({ length: 4 }, () => engine.nas.holdNext())
+    const ids = Array.from({ length: 6 }, (_, index) => engine.enqueue(engine.localFile(`d${index}.mkv`), { relPath: `d${index}.mkv` }))
+    engine.start()
+    await engine.until(() => engine.eventsOf('started').length === 4, { polls: 2 })
+    engine.nas.dropAll()
+    await engine.drain({ polls: 60 })
+
+    expect(ids.map((id) => engine.job(id).status)).toEqual(ids.map(() => 'DONE'))
+    expect(engine.eventsOf('failed')).toHaveLength(0)
   })
 })

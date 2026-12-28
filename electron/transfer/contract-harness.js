@@ -250,6 +250,8 @@ export async function createEngine(options = {}) {
   const transfer = createTransferEngine({
     queue,
     getConnection: (connectionId) => config.connections.find((connection) => connection.id === connectionId) ?? null,
+    // The transfers-at-once setting, read live (config.transferConcurrency).
+    getConcurrency: () => config.transferConcurrency,
     createBackend,
     notify: (title, body) => notifications.push({ title, body }),
     activity: (entry) => activity.push(entry),
