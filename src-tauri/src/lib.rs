@@ -13,6 +13,8 @@ pub fn run() {
         commands::window_toggle_maximize,
         commands::window_close,
         commands::window_is_maximized,
+        commands::config_get,
+        commands::config_set,
     ];
 
     tauri::Builder::default()
@@ -29,6 +31,21 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            // While the port is in progress this build opens the Electron
+            // build's own files in its userData folder (%APPDATA%\WinRaid on
+            // Windows: the per-user config directory plus the product name, as
+            // Electron resolves it) and reads and writes the same config.json
+            // and Local State in place. Nothing is copied or migrated, so both
+            // builds always see the same connections, saved passwords and
+            // pinned host keys, and either can be launched at any time.
+            let store = match app.path().config_dir() {
+                Ok(config_dir) => commands::ConfigStore::open(&config_dir.join("WinRaid")),
+                Err(error) => commands::ConfigStore::unavailable(format!(
+                    "The settings folder could not be located: {error}"
+                )),
+            };
+            app.manage(store);
+
             if let Some(window) = app.get_webview_window("main") {
                 let maximized = Arc::new(AtomicBool::new(window.is_maximized().unwrap_or(false)));
                 let watched = window.clone();

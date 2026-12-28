@@ -15,7 +15,6 @@ export const NOT_PORTED = 'NOT_PORTED'
 // Pure reads of empty state the UI needs in order to draw its first frame.
 // Everything else that is not ported fails loudly.
 const BOOT_DEFAULTS = {
-  config_get: (args) => (args[0] == null ? {} : null),
   watcher_list: () => ({}),
   queue_list: () => [],
   queue_stats: () => ({ lifetimeCompleted: 0 }),
