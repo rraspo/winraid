@@ -35,6 +35,12 @@ impl std::error::Error for ShellQuoteError {}
 /// Non-string input (`shQuote(42)` throwing) has no Rust counterpart: the
 /// signature only takes text.
 pub fn sh_quote(text: &str) -> Result<String, ShellQuoteError> {
-    let _ = text;
-    unimplemented!()
+    if let Some(index) = text.chars().position(|character| character.is_ascii_control()) {
+        return Err(ShellQuoteError::ControlCharacter { index });
+    }
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('\'');
+    quoted.push_str(&text.replace('\'', "'\\''"));
+    quoted.push('\'');
+    Ok(quoted)
 }

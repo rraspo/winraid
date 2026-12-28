@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::paths::{base_name, join_remote, parent_dir, trim_trailing_slashes};
 use super::RemoteError;
 
 /// The trash folder's name inside the connection's chosen folder.
@@ -54,24 +55,41 @@ pub struct TrashListEntry {
 /// Absolute path of a connection's trash folder: `root` with trailing slashes
 /// trimmed (`/` stays `/`) joined with [`TRASH_DIR`] (`trashRoot`).
 pub fn trash_root(root: &str) -> String {
-    let _ = root;
-    unimplemented!()
+    join_remote(&trim_trailing_slashes(root), TRASH_DIR)
+}
+
+fn invalid_entry() -> RemoteError {
+    RemoteError::Refused("Invalid trash entry".to_string())
+}
+
+/// `posix.extname(name)`: the last `.ext`, empty when the only dots lead the
+/// name (`.hidden`).
+pub(crate) fn extension_of(name: &str) -> &str {
+    match name.rfind('.') {
+        Some(index) if !name[..index].chars().all(|character| character == '.') => &name[index..],
+        _ => "",
+    }
 }
 
 /// True for exactly one harmless path segment (`isPathSegment`): 1 to 255
 /// characters (UTF-16 code units in the JS; chars here), not `.` or `..`, no
 /// `/` or `\`, no control characters (U+0000 to U+001F, U+007F).
 pub fn is_path_segment(value: &str) -> bool {
-    let _ = value;
-    unimplemented!()
+    let length = value.chars().count();
+    (1..=255).contains(&length)
+        && value != "."
+        && value != ".."
+        && !value.chars().any(|character| character == '/' || character == '\\' || character.is_ascii_control())
 }
 
 /// Absolute path of one entry's directory inside the trash (`entryDir`).
 /// Fails with `Refused("Invalid trash entry")` when `id` is not a single
 /// path segment.
 pub fn entry_dir(root: &str, id: &str) -> Result<String, RemoteError> {
-    let _ = (root, id);
-    unimplemented!()
+    if !is_path_segment(id) {
+        return Err(invalid_entry());
+    }
+    Ok(join_remote(&trash_root(root), id))
 }
 
 /// Where `path` goes when deleted: its own entry directory `id`, its own name
@@ -84,8 +102,15 @@ pub fn entry_dir(root: &str, id: &str) -> Result<String, RemoteError> {
 ///   ancestor of the root;
 /// - `Refused("Invalid trash entry")` when `id` is not a path segment.
 pub fn trash_destination(root: &str, path: &str, id: &str) -> Result<String, RemoteError> {
-    let _ = (root, path, id);
-    unimplemented!()
+    let root_norm = trim_trailing_slashes(root);
+    let target = trim_trailing_slashes(path);
+    if target.split('/').any(|segment| segment == TRASH_DIR) {
+        return Err(RemoteError::Refused("That item is already in the trash".to_string()));
+    }
+    if target == "/" || target == root_norm || root_norm.starts_with(&format!("{target}/")) {
+        return Err(RemoteError::Refused("The connection folder itself cannot be moved to the trash".to_string()));
+    }
+    Ok(join_remote(&entry_dir(&root_norm, id)?, &base_name(&target)))
 }
 
 /// Where a trashed entry comes back to (`restoreDestination`). `is_taken`
@@ -101,30 +126,44 @@ pub fn restore_destination(
     is_dir: bool,
     is_taken: &dyn Fn(&str) -> bool,
 ) -> Result<String, RemoteError> {
-    let _ = (original_path, is_dir, is_taken);
-    unimplemented!()
+    if !is_taken(original_path) {
+        return Ok(original_path.to_string());
+    }
+    let dir = parent_dir(original_path);
+    let name = base_name(original_path);
+    let extension = if is_dir { "" } else { extension_of(&name) };
+    let stem = &name[..name.len() - extension.len()];
+    for attempt in 1..=MAX_RESTORE_ATTEMPTS {
+        let suffix = if attempt == 1 { " (restored)".to_string() } else { format!(" (restored {attempt})") };
+        let candidate = join_remote(&dir, &format!("{stem}{suffix}{extension}"));
+        if !is_taken(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(RemoteError::Refused("Could not find a free name to restore to".to_string()))
 }
 
 /// Entries deleted at least `max_age_days` days before `now` (milliseconds),
 /// in input order (`expiredEntries`). A limit of 0 keeps everything; an entry
 /// with no `deleted_at` never expires.
 pub fn expired_entries(entries: &[TrashListEntry], now: i64, max_age_days: u32) -> Vec<TrashListEntry> {
-    let _ = (entries, now, max_age_days);
-    unimplemented!()
+    if max_age_days == 0 {
+        return Vec::new();
+    }
+    let cutoff = now - i64::from(max_age_days) * DAY_MS;
+    entries.iter().filter(|entry| entry.deleted_at.is_some_and(|deleted| deleted <= cutoff)).cloned().collect()
 }
 
 /// Total bytes the trash holds (`trashSize`).
 pub fn trash_size(entries: &[TrashListEntry]) -> u64 {
-    let _ = entries;
-    unimplemented!()
+    entries.iter().map(|entry| entry.size).sum()
 }
 
 /// A connection's configured trash folder (`resolveTrashFolder`): the value
 /// when it is a string with non-whitespace content (returned untrimmed),
 /// otherwise `None` for missing, null, non-string, empty or blank.
 pub fn resolve_trash_folder(raw: Option<&Value>) -> Option<String> {
-    let _ = raw;
-    unimplemented!()
+    raw.and_then(Value::as_str).filter(|folder| !folder.trim().is_empty()).map(str::to_string)
 }
 
 /// What a trash list, restore or purge gets to work with (`trashContextFor`).
@@ -145,6 +184,9 @@ pub enum TrashContext<D> {
 /// missing folder is [`TrashContext::NoFolder`], otherwise
 /// [`TrashContext::Ready`].
 pub fn trash_context_for<D>(base: Result<D, String>, folder: Option<String>) -> TrashContext<D> {
-    let _ = (base, folder);
-    unimplemented!()
+    match (base, folder) {
+        (Err(message), _) => TrashContext::Error(message),
+        (Ok(_), None) => TrashContext::NoFolder,
+        (Ok(deps), Some(root)) => TrashContext::Ready { root, deps },
+    }
 }

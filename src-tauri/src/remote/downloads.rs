@@ -8,15 +8,168 @@
 //! which stops mid-file, removes the partial file and keeps finished ones.
 
 use std::future::Future;
-use std::marker::PhantomData;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
 
-use super::RemoteSession;
+use super::path_guard::is_safe_local_segment;
+use super::paths::base_name;
+use super::sftp_helpers::backup_walk_remote;
+use super::{is_valid_remote_path, js_truthy, unique_id, RemoteError, RemoteSession};
+
+/// One file of a planned job.
+struct PlannedFile {
+    remote_path: String,
+    local_path: PathBuf,
+    size: u64,
+    name: String,
+}
+
+async fn plan_files<S: RemoteSession>(session: &S, items: &[DownloadItem]) -> Result<Vec<PlannedFile>, RemoteError> {
+    let mut files = Vec::new();
+    for item in items {
+        if item.is_dir {
+            let walked = backup_walk_remote(session, &item.remote_path, &base_name(&item.remote_path)).await?;
+            for file in walked {
+                let segments: Vec<&str> = file.rel_path.split('/').collect();
+                if !segments.iter().all(|segment| is_safe_local_segment(segment)) {
+                    continue;
+                }
+                let mut local_path = item.local_path.clone();
+                local_path.extend(segments);
+                files.push(PlannedFile {
+                    name: base_name(&file.remote_path),
+                    remote_path: file.remote_path,
+                    local_path,
+                    size: file.size,
+                });
+            }
+        } else {
+            let attrs = session.stat(&item.remote_path).await?;
+            files.push(PlannedFile {
+                remote_path: item.remote_path.clone(),
+                local_path: item.local_path.clone(),
+                size: attrs.size.unwrap_or(0),
+                name: base_name(&item.remote_path),
+            });
+        }
+    }
+    Ok(files)
+}
+
+struct Job {
+    snapshot: DownloadSnapshot,
+    cancel: Arc<AtomicBool>,
+}
+
+struct Shared<P> {
+    provider: Arc<P>,
+    jobs: Mutex<Vec<Job>>,
+    on_update: SnapshotSink,
+    on_finish: SnapshotSink,
+    progress_interval: Duration,
+}
+
+impl<P: SessionProvider> Shared<P> {
+    fn jobs(&self) -> std::sync::MutexGuard<'_, Vec<Job>> {
+        self.jobs.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Applies `change` to the job and publishes the result.
+    fn update(&self, id: &str, change: impl FnOnce(&mut DownloadSnapshot)) {
+        let snapshot = {
+            let mut jobs = self.jobs();
+            let Some(job) = jobs.iter_mut().find(|job| job.snapshot.id == id) else { return };
+            change(&mut job.snapshot);
+            job.snapshot.clone()
+        };
+        (self.on_update)(snapshot);
+    }
+
+    fn finish(&self, id: &str, state: DownloadState, error: Option<String>) {
+        let mut final_snapshot = None;
+        self.update(id, |snapshot| {
+            snapshot.state = state;
+            snapshot.error = error;
+            snapshot.current_file = None;
+            final_snapshot = Some(snapshot.clone());
+        });
+        if let Some(snapshot) = final_snapshot {
+            (self.on_finish)(snapshot);
+        }
+    }
+
+    async fn run(self: Arc<Self>, id: String, connection_id: String, items: Vec<DownloadItem>, cancel: Arc<AtomicBool>) {
+        let canceled = || cancel.load(Ordering::SeqCst);
+        let Some(session) = self.provider.session(&connection_id).await else {
+            return self.finish(&id, DownloadState::Failed, Some("Connection unavailable".to_string()));
+        };
+        let files = match plan_files(&*session, &items).await {
+            Ok(files) => files,
+            Err(_) if canceled() => return self.finish(&id, DownloadState::Canceled, None),
+            Err(error) => return self.finish(&id, DownloadState::Failed, Some(error.to_string())),
+        };
+        if canceled() {
+            return self.finish(&id, DownloadState::Canceled, None);
+        }
+        self.update(&id, |snapshot| {
+            snapshot.files_total = files.len();
+            snapshot.bytes_total = files.iter().map(|file| file.size).sum();
+            snapshot.state = DownloadState::Running;
+        });
+
+        let mut bytes_before = 0;
+        for file in files {
+            if canceled() {
+                return self.finish(&id, DownloadState::Canceled, None);
+            }
+            self.update(&id, |snapshot| snapshot.current_file = Some(file.name.clone()));
+            if let Some(parent) = file.local_path.parent() {
+                if let Err(error) = std::fs::create_dir_all(parent) {
+                    return self.finish(&id, DownloadState::Failed, Some(error.to_string()));
+                }
+            }
+            let mut last_published = Instant::now();
+            let mut transferred_so_far = 0;
+            let result = session
+                .download(&file.remote_path, &file.local_path, &mut |transferred: u64| {
+                    if canceled() {
+                        return ControlFlow::Break(());
+                    }
+                    transferred_so_far = transferred;
+                    if self.progress_interval.is_zero() || last_published.elapsed() >= self.progress_interval {
+                        last_published = Instant::now();
+                        self.provider.touch(&connection_id);
+                        self.update(&id, |snapshot| snapshot.bytes_done = bytes_before + transferred);
+                    } else if let Some(job) = self.jobs().iter_mut().find(|job| job.snapshot.id == id) {
+                        job.snapshot.bytes_done = bytes_before + transferred;
+                    }
+                    ControlFlow::Continue(())
+                })
+                .await;
+            if let Err(error) = result {
+                let _ = std::fs::remove_file(&file.local_path);
+                return if canceled() {
+                    self.finish(&id, DownloadState::Canceled, None)
+                } else {
+                    self.finish(&id, DownloadState::Failed, Some(error.message))
+                };
+            }
+            bytes_before += transferred_so_far;
+            let done_bytes = bytes_before;
+            if let Some(job) = self.jobs().iter_mut().find(|job| job.snapshot.id == id) {
+                job.snapshot.files_done += 1;
+                job.snapshot.bytes_done = done_bytes;
+            }
+        }
+        self.finish(&id, DownloadState::Done, None);
+    }
+}
 
 /// A job's lifecycle: `preparing -> running -> done | failed | canceled`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -32,8 +185,7 @@ pub enum DownloadState {
 impl DownloadState {
     /// True for `done`, `failed` and `canceled`.
     pub fn is_finished(self) -> bool {
-        let _ = self;
-        unimplemented!()
+        matches!(self, DownloadState::Done | DownloadState::Failed | DownloadState::Canceled)
     }
 }
 
@@ -69,8 +221,10 @@ pub struct DownloadItem {
 /// A job's label (`start`): the last segment of the one item's remote path,
 /// or `"N items"`.
 pub fn download_label(items: &[DownloadItem]) -> String {
-    let _ = items;
-    unimplemented!()
+    match items {
+        [only] => base_name(&only.remote_path),
+        _ => format!("{} items", items.len()),
+    }
 }
 
 /// A checked `downloads:start` request: connection id, items, destination.
@@ -87,8 +241,28 @@ pub fn parse_download_request(
     items: &Value,
     destination: &Value,
 ) -> Result<DownloadRequest, String> {
-    let _ = (connection_id, items, destination);
-    unimplemented!()
+    let connection_id = match connection_id.as_str() {
+        Some(id) if !id.trim().is_empty() => id.to_string(),
+        _ => return Err("Invalid connectionId".to_string()),
+    };
+    let list = items.as_array().filter(|list| !list.is_empty()).ok_or_else(|| "Nothing to download".to_string())?;
+    let mut parsed = Vec::with_capacity(list.len());
+    for item in list {
+        let remote_path = item.get("remotePath").and_then(Value::as_str).filter(|path| is_valid_remote_path(path));
+        let Some(remote_path) = remote_path else { return Err("Invalid remote path".to_string()) };
+        let local_path = item.get("localPath").and_then(Value::as_str).filter(|path| !path.is_empty());
+        let Some(local_path) = local_path else { return Err("Invalid local path".to_string()) };
+        parsed.push(DownloadItem {
+            remote_path: remote_path.to_string(),
+            local_path: PathBuf::from(local_path),
+            is_dir: js_truthy(item.get("isDir")),
+        });
+    }
+    let destination = match destination.as_str() {
+        Some(text) if !text.is_empty() => text.to_string(),
+        _ => return Err("Invalid destination".to_string()),
+    };
+    Ok((connection_id, parsed, destination))
 }
 
 /// Where downloads get their sessions: the browse pool in production.
@@ -133,7 +307,8 @@ pub type SnapshotSink = Arc<dyn Fn(DownloadSnapshot) + Send + Sync>;
 /// 6. Finishing sets the state, clears `currentFile`, publishes, then calls
 ///    `on_finish` with the final snapshot.
 pub struct DownloadManager<P: SessionProvider> {
-    _provider: PhantomData<P>,
+    shared: Arc<Shared<P>>,
+    runtime: tokio::runtime::Handle,
 }
 
 impl<P: SessionProvider> DownloadManager<P> {
@@ -145,31 +320,63 @@ impl<P: SessionProvider> DownloadManager<P> {
         on_finish: SnapshotSink,
         progress_interval: Duration,
     ) -> DownloadManager<P> {
-        let _ = (provider, on_update, on_finish, progress_interval);
-        unimplemented!()
+        DownloadManager {
+            shared: Arc::new(Shared { provider, jobs: Mutex::new(Vec::new()), on_update, on_finish, progress_interval }),
+            runtime: tokio::runtime::Handle::current(),
+        }
     }
 
     /// Starts a job in the background and returns its id at once (a fresh
     /// unique id per job).
     pub fn start(&self, connection_id: &str, items: Vec<DownloadItem>, destination: &str) -> String {
-        let _ = (connection_id, items, destination);
-        unimplemented!()
+        let id = unique_id();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let snapshot = DownloadSnapshot {
+            id: id.clone(),
+            connection_id: connection_id.to_string(),
+            label: download_label(&items),
+            destination: destination.to_string(),
+            state: DownloadState::Preparing,
+            files_done: 0,
+            files_total: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+            current_file: None,
+            error: None,
+        };
+        self.shared.jobs().push(Job { snapshot: snapshot.clone(), cancel: cancel.clone() });
+        (self.shared.on_update)(snapshot);
+        let shared = self.shared.clone();
+        self.runtime.spawn(shared.run(id.clone(), connection_id.to_string(), items, cancel));
+        id
     }
 
     /// Asks a running job to stop. False for an unknown or finished job.
     pub fn cancel(&self, id: &str) -> bool {
-        let _ = id;
-        unimplemented!()
+        let jobs = self.shared.jobs();
+        match jobs.iter().find(|job| job.snapshot.id == id) {
+            Some(job) if !job.snapshot.state.is_finished() => {
+                job.cancel.store(true, Ordering::SeqCst);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Every known job's snapshot, finished ones included, in start order.
     pub fn list(&self) -> Vec<DownloadSnapshot> {
-        unimplemented!()
+        self.shared.jobs().iter().map(|job| job.snapshot.clone()).collect()
     }
 
     /// Forgets a finished job. False for an unknown or unfinished job.
     pub fn dismiss(&self, id: &str) -> bool {
-        let _ = id;
-        unimplemented!()
+        let mut jobs = self.shared.jobs();
+        match jobs.iter().position(|job| job.snapshot.id == id) {
+            Some(index) if jobs[index].snapshot.state.is_finished() => {
+                jobs.remove(index);
+                true
+            }
+            _ => false,
+        }
     }
 }

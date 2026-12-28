@@ -4,7 +4,10 @@
 
 use serde::Serialize;
 
-use super::{OpContext, RemoteError, RemoteSession, WarnFn};
+use super::remote_trash::move_to_trash;
+use super::sftp_helpers::sftp_rm_rf;
+use super::shell_quote::sh_quote;
+use super::{check_remote_path, OpContext, RemoteError, RemoteSession, SessionErrorKind, WarnFn};
 
 /// The message every copy failure shows when it traces back to the connection
 /// having no server-side exec at all (`NO_EXEC_MESSAGE`).
@@ -50,8 +53,44 @@ pub async fn move_remote_path<S: RemoteSession>(
     dst_path: &str,
     warn: WarnFn<'_>,
 ) -> PathOpOutcome {
-    let _ = (session, src_path, dst_path, warn);
-    unimplemented!()
+    let moved = match (sh_quote(src_path), sh_quote(dst_path)) {
+        (Ok(src), Ok(dst)) => match session.exec(&format!("mv -- {src} {dst}")).await {
+            Ok(output) if output.code == 0 => true,
+            Ok(output) => {
+                warn(&format!("mv exited {}{}, falling back to SFTP rename", output.code, stderr_suffix(&output.stderr)));
+                false
+            }
+            Err(error) => {
+                match error.kind {
+                    SessionErrorKind::ExecUnavailable => warn("no SSH client in pool, using SFTP rename"),
+                    SessionErrorKind::ChannelLost => {
+                        warn(&format!("SSH stream error ({}), falling back to SFTP rename", error.message))
+                    }
+                    _ => warn(&format!("SSH exec error ({}), falling back to SFTP rename", error.message)),
+                }
+                false
+            }
+        },
+        _ => {
+            warn("path holds control characters, using SFTP rename");
+            false
+        }
+    };
+    if moved {
+        return PathOpOutcome { ok: true, error: None, via: "ssh mv" };
+    }
+    match session.rename(src_path, dst_path).await {
+        Ok(()) => PathOpOutcome { ok: true, error: None, via: "sftp rename" },
+        Err(error) => PathOpOutcome { ok: false, error: Some(error.message), via: "sftp rename" },
+    }
+}
+
+/// `" — <trimmed stderr>"`, or nothing when stderr is blank.
+fn stderr_suffix(stderr: &str) -> String {
+    match stderr.trim() {
+        "" => String::new(),
+        trimmed => format!(" — {trimmed}"),
+    }
 }
 
 /// The app's only remote copy: `cp -r -- <src> <dst>` over exec
@@ -70,8 +109,36 @@ pub async fn copy_remote_path<S: RemoteSession>(
     dst_path: &str,
     warn: WarnFn<'_>,
 ) -> PathOpOutcome {
-    let _ = (session, src_path, dst_path, warn);
-    unimplemented!()
+    let no_exec = PathOpOutcome { ok: false, error: Some(NO_EXEC_MESSAGE.to_string()), via: "ssh cp" };
+    let (Ok(src), Ok(dst)) = (sh_quote(src_path), sh_quote(dst_path)) else {
+        warn("path holds control characters, cannot copy it with a shell command");
+        return PathOpOutcome { ok: false, error: Some("Invalid remote path".to_string()), via: "ssh cp" };
+    };
+    match session.exec(&format!("cp -r -- {src} {dst}")).await {
+        Ok(output) if output.code == 0 => PathOpOutcome { ok: true, error: None, via: "ssh cp" },
+        Ok(output) => {
+            warn(&format!("cp exited {}{}", output.code, stderr_suffix(&output.stderr)));
+            let stderr = output.stderr.trim();
+            let error = if stderr.is_empty() { format!("cp exited with code {}", output.code) } else { stderr.to_string() };
+            PathOpOutcome { ok: false, error: Some(error), via: "ssh cp" }
+        }
+        Err(error) => {
+            match error.kind {
+                SessionErrorKind::ExecUnavailable => {
+                    warn("no SSH client in pool, cannot copy — this connection has no server-side exec")
+                }
+                SessionErrorKind::ChannelLost => warn(&format!(
+                    "SSH stream error ({}), this connection cannot run commands on the server",
+                    error.message
+                )),
+                _ => warn(&format!(
+                    "SSH exec error ({}), this connection cannot run commands on the server",
+                    error.message
+                )),
+            }
+            no_exec
+        }
+    }
 }
 
 /// A remote delete (`deleteRemote`): permanent unless the connection has a
@@ -94,14 +161,28 @@ pub async fn delete_remote<S: RemoteSession>(
     path: &str,
     is_dir: bool,
 ) -> Result<DeleteOutcome, RemoteError> {
-    let _ = (ctx, trash_folder, path, is_dir);
-    unimplemented!()
+    check_remote_path(path)?;
+    match trash_folder.filter(|folder| !folder.trim().is_empty()) {
+        None => {
+            if is_dir {
+                sftp_rm_rf(ctx.session, path).await?;
+            } else {
+                ctx.session.unlink(path).await?;
+            }
+            Ok(DeleteOutcome { ok: true, trashed: false, trash_path: None })
+        }
+        Some(folder) => {
+            let moved = move_to_trash(ctx, folder, path, is_dir).await?;
+            Ok(DeleteOutcome { ok: true, trashed: true, trash_path: Some(moved.trash_path) })
+        }
+    }
 }
 
 /// Creates one remote folder (`remote:mkdir`). A path failing
 /// `validate_remote_path` is `Refused("Invalid remote path")` with no session
 /// call; a session failure (exists, parent missing) carries its message.
 pub async fn make_dir<S: RemoteSession>(session: &S, path: &str) -> Result<(), RemoteError> {
-    let _ = (session, path);
-    unimplemented!()
+    check_remote_path(path)?;
+    session.mkdir(path).await?;
+    Ok(())
 }

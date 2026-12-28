@@ -90,3 +90,45 @@ pub struct OpContext<'a, S: RemoteSession> {
     pub now: &'a (dyn Fn() -> i64 + Send + Sync),
     pub warn: WarnFn<'a>,
 }
+
+/// The refusal every operation gives a path that fails `validate_remote_path`.
+pub(crate) fn invalid_remote_path() -> RemoteError {
+    RemoteError::Refused("Invalid remote path".to_string())
+}
+
+/// `validate_remote_path` over a `&str`, as the refusal above.
+pub(crate) fn check_remote_path(path: &str) -> Result<(), RemoteError> {
+    if crate::config::validate_remote_path(&serde_json::Value::String(path.to_string())) {
+        Ok(())
+    } else {
+        Err(invalid_remote_path())
+    }
+}
+
+/// `validate_remote_path` for a `&str`.
+pub(crate) fn is_valid_remote_path(path: &str) -> bool {
+    check_remote_path(path).is_ok()
+}
+
+/// JavaScript truthiness of a JSON value (`Boolean(value)`).
+pub(crate) fn js_truthy(value: Option<&serde_json::Value>) -> bool {
+    use serde_json::Value;
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|float| float != 0.0 && !float.is_nan()),
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// A fresh id, unique within this machine: the clock in nanoseconds, the
+/// process id and a per-process counter, as hex.
+pub fn unique_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    format!("{nanos:x}-{:x}-{:x}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed))
+}
