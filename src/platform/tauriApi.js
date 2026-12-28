@@ -32,7 +32,8 @@ export function buildTauriApi({ invoke, listen, onNotPorted = () => {} }) {
 
   const call = async (command, args) => {
     try {
-      return await invoke(command, { args })
+      // JSON.stringify drops an ArrayBuffer's bytes ({}); a typed array keeps them.
+      return await invoke(command, { args: args.map((arg) => (arg instanceof ArrayBuffer ? new Uint8Array(arg) : arg)) })
     } catch (error) {
       if (isNotPorted(error)) onNotPorted(error, command)
       throw error
