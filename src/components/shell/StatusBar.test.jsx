@@ -45,7 +45,6 @@ const defaultProps = {
   queueDepth:      0,
   batchTotal:      0,
   batchConnections: new Set(),
-  currentFileProgress: 0,
   connections:     CONNECTIONS,
   onNavigate:      vi.fn(),
 }

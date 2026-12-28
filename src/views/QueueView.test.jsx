@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { render, screen, act } from '@testing-library/react'
+import { render, screen, act, within } from '@testing-library/react'
 import { createWinraidMock } from '../__mocks__/winraid'
 import QueueView from './QueueView'
 
@@ -116,6 +116,32 @@ describe('QueueView', () => {
 
     render(<QueueView connections={TEST_CONNECTIONS} />)
     expect(await screen.findByText('45%')).toBeInTheDocument()
+  })
+
+  it('shows every transfer running at once with its own progress, ticks interleaved', async () => {
+    let progressCb
+    window.winraid.queue.onProgress = vi.fn((cb) => { progressCb = cb; return () => {} })
+    window.winraid.queue.list.mockResolvedValue([
+      makeJob({ id: 'j1', filename: 'one.mkv', status: 'TRANSFERRING', progress: 0 }),
+      makeJob({ id: 'j2', filename: 'two.mkv', status: 'TRANSFERRING', progress: 0 }),
+      makeJob({ id: 'j3', filename: 'three.mkv', status: 'TRANSFERRING', progress: 0 }),
+      makeJob({ id: 'j4', filename: 'four.mkv', status: 'PENDING' }),
+    ])
+
+    render(<QueueView connections={TEST_CONNECTIONS} />)
+    await screen.findByText('one.mkv')
+    act(() => {
+      progressCb({ jobId: 'j1', percent: 10 })
+      progressCb({ jobId: 'j3', percent: 70 })
+      progressCb({ jobId: 'j2', percent: 40 })
+    })
+
+    // Rows keep the list's order, so each percentage belongs to the file at
+    // the same position.
+    const transferring = screen.getByRole('region', { name: 'Transferring' })
+    expect(within(transferring).getAllByText(/\.mkv$/).map((node) => node.textContent)).toEqual(['one.mkv', 'two.mkv', 'three.mkv'])
+    expect(within(transferring).getAllByText(/^\d+%$/).map((node) => node.textContent)).toEqual(['10%', '40%', '70%'])
+    expect(screen.getByText('3 transferring · 1 waiting')).toBeInTheDocument()
   })
 
   it('shows retry and remove buttons only for ERROR jobs', async () => {

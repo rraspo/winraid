@@ -85,11 +85,6 @@ export default function App() {
   // "· ConnectionName" suffix doesn't blink in/out between transfers.
   // Cleared alongside batchTotal when the batch drains.
   const [batchConnections, setBatchConnections] = useState(() => new Set())
-  // Progress (0–1) of the file currently being transferred. Resets to 0
-  // when a new file enters TRANSFERRING, climbs as bytes arrive, and
-  // hits 1 just before the file transitions to DONE. Held at the last
-  // value between files (worker is serial; brief gap reads as "done").
-  const [currentFileProgress, setCurrentFileProgress] = useState(0)
   const [backupRun, setBackupRun] = useState({
     runStatus:   'idle',
     stats:       null,
@@ -220,8 +215,6 @@ export default function App() {
 
           if (nextStatus === 'TRANSFERRING') {
             setActiveTransfers((prev) => new Map(prev).set(job.id, job.connectionId ?? null))
-            // A new file is starting — reset the per-file ring to empty.
-            setCurrentFileProgress(0)
             // Accumulate the connection into the batch-level set so the
             // status bar suffix stays put between files.
             if (job.connectionId) {
@@ -274,20 +267,8 @@ export default function App() {
       setActiveTransfers((prev) => (prev.size > 0 ? new Map() : prev))
       setBatchTotal((t) => (t > 0 ? 0 : t))
       setBatchConnections((s) => (s.size > 0 ? new Set() : s))
-      setCurrentFileProgress(0)
     }
   }, [queueDepth])
-
-  // Live byte-level progress for the file currently being transferred.
-  // Worker is serial so only one file is in flight at a time.
-  useEffect(() => {
-    if (!window.winraid) return
-    return window.winraid.queue.onProgress((payload) => {
-      if (typeof payload?.percent === 'number') {
-        setCurrentFileProgress(payload.percent / 100)
-      }
-    })
-  }, [])
 
   // --- Connection state (shared between the nav rail and the views) ---------
   const [connEdit,    setConnEdit]    = useState(null)  // null | { conn }
