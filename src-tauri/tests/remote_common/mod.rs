@@ -570,7 +570,8 @@ impl RemoteSession for FakeNas {
         }
         let content = self.content(remote_path).ok_or_else(no_such_file)?;
         let midway = self.failure_for(Op::DownloadMidway, remote_path);
-        let gate = self.gates.lock().unwrap().get(remote_path).cloned();
+        // Held once, after the first quarter (see gate_download).
+        let mut gate = self.gates.lock().unwrap().get(remote_path).cloned();
         let local_error = |error: std::io::Error| session_error(SessionErrorKind::Other, &error.to_string());
         std::fs::write(local_path, b"").map_err(local_error)?;
         // Read in quarters, as the downloads vitest fake does, so progress is
@@ -579,7 +580,7 @@ impl RemoteSession for FakeNas {
         let mut position = 0;
         while position < content.len() {
             if position > 0 {
-                if let Some(gate) = &gate {
+                if let Some(gate) = gate.take() {
                     gate.notified().await;
                 }
                 if let Some(error) = &midway {
