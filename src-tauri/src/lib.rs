@@ -1,4 +1,5 @@
 mod commands;
+pub mod config;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
