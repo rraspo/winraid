@@ -1,0 +1,77 @@
+{
+  "jobs": [
+    {
+      "id": "0b9f3c1e-7a52-4d0e-9d66-5d1f6a8c2b01",
+      "srcPath": "C:\\Media\\Shows\\Season 1\\ep1.mkv",
+      "filename": "ep1.mkv",
+      "relPath": "Shows/Season 1/ep1.mkv",
+      "size": 734003200,
+      "status": "PENDING",
+      "progress": 0,
+      "errorMsg": "",
+      "errorAt": null,
+      "operation": "copy",
+      "connectionId": "conn-1",
+      "remoteDest": null,
+      "retries": 0,
+      "createdAt": 1790000000000
+    },
+    {
+      "id": "6c2a9d54-1e8b-4f3a-8a07-3b9e5c7d1f02",
+      "srcPath": "C:\\Media\\Shows\\Season 1\\ep2.mkv",
+      "filename": "ep2.mkv",
+      "relPath": "Shows/Season 1/ep2.mkv",
+      "size": 801112064,
+      "status": "TRANSFERRING",
+      "progress": 0.42,
+      "errorMsg": "",
+      "errorAt": null,
+      "operation": "move",
+      "connectionId": "conn-1",
+      "remoteDest": null,
+      "retries": 1,
+      "createdAt": 1790000001000,
+      "targetRelPath": "Shows/Season 1/ep2 (1).mkv"
+    },
+    {
+      "id": "d41e7b88-93c6-4a5d-b2f1-7e0a4c6d8e03",
+      "srcPath": "C:\\Media\\Photos\\beach.jpg",
+      "filename": "beach.jpg",
+      "relPath": "beach.jpg",
+      "size": 4096,
+      "status": "DONE",
+      "progress": 1,
+      "errorMsg": "",
+      "errorAt": null,
+      "operation": "copy",
+      "connectionId": "conn-1",
+      "remoteDest": "/mnt/user/media/dropped",
+      "retries": 0,
+      "createdAt": 1790000002000
+    },
+    {
+      "id": "a85f2c13-6d7e-4b90-9c24-1f3e8a5b7c04",
+      "srcPath": "C:\\Media\\broken.bin",
+      "filename": "broken.bin",
+      "relPath": "broken.bin",
+      "size": null,
+      "status": "ERROR",
+      "progress": 0.1,
+      "errorMsg": "Permission denied",
+      "errorAt": 1790000003500,
+      "operation": "copy",
+      "connectionId": null,
+      "remoteDest": null,
+      "retries": 2,
+      "createdAt": 1790000003000
+    }
+  ],
+  "lifetimeCompleted": 12,
+  "cleared": [
+    {
+      "srcPath": "C:\\Media\\old\\gone.mkv",
+      "connectionId": "conn-1",
+      "clearedAt": 1789000000000
+    }
+  ]
+}
