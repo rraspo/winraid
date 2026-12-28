@@ -20,9 +20,13 @@ pub mod known_hosts;
 pub mod secrets;
 pub mod validation;
 
+use std::fs;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde_json::Value;
+use serde_json::{json, Map, Value};
+use zeroize::Zeroize;
 
 pub use known_hosts::{host_key_fingerprint, host_key_id, HostKeyVerdict};
 pub use secrets::{OsCrypt, SecretError, SecretField, SecretIssue};
@@ -70,7 +74,22 @@ pub const CONFIG_SET_ALLOWLIST: &[&str] = &[
 /// }
 /// ```
 pub fn defaults() -> Value {
-    unimplemented!()
+    json!({
+        "backup": { "sources": [], "localDest": "" },
+        "browse": { "cacheMode": "stale", "cacheMutation": "update" },
+        "connections": [],
+        "snapshot": { "format": "jpeg" },
+        "activeConnectionId": null,
+        "defaultConnection": null,
+        "stoppedWatchers": []
+    })
+}
+
+fn defaults_map() -> Map<String, Value> {
+    match defaults() {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
 }
 
 /// Where the Electron build keeps its files, given its userData folder
@@ -87,8 +106,10 @@ pub struct ElectronPaths {
 impl ElectronPaths {
     /// Resolves both paths under `user_data`. Pure: touches no file.
     pub fn under(user_data: &Path) -> ElectronPaths {
-        let _ = user_data;
-        unimplemented!()
+        ElectronPaths {
+            config_file: user_data.join("WinRaid").join("config.json"),
+            local_state: user_data.join("Local State"),
+        }
     }
 }
 
@@ -110,12 +131,23 @@ pub enum ConfigError {
 
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let _ = formatter;
-        unimplemented!()
+        match self {
+            ConfigError::Io(error) => write!(formatter, "reading or writing config.json failed: {error}"),
+            ConfigError::Parse(reason) => write!(formatter, "config.json could not be read: {reason}"),
+            ConfigError::ForbiddenKey(key) => write!(formatter, "config key \"{key}\" may not be written from the renderer"),
+            ConfigError::InvalidKey(key) => write!(formatter, "config key \"{key}\" is malformed"),
+        }
     }
 }
 
-impl std::error::Error for ConfigError {}
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ConfigError::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 /// What a successful write reports back, mirroring the object
 /// `setConfig()` returns in `electron/config.js`.
@@ -131,14 +163,235 @@ pub struct SetOutcome {
 /// An open config file: the merged, decrypted in-memory view plus what is
 /// needed to write it back.
 pub struct Config {
-    _private: (),
+    path: PathBuf,
+    /// The merged view, passwords in plaintext.
+    view: Map<String, Value>,
+    crypto: Option<OsCrypt>,
+    /// For every password in the file as last loaded or saved: what the view
+    /// showed and what the file held, so an unchanged password is written
+    /// back as it was.
+    tracked: Vec<TrackedSecret>,
+    issues: Vec<SecretIssue>,
 }
 
 impl std::fmt::Debug for Config {
     /// Must not print secret values.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let _ = formatter;
-        unimplemented!()
+        let connections = match self.view.get("connections") {
+            Some(Value::Array(connections)) => connections.len(),
+            _ => 0,
+        };
+        formatter
+            .debug_struct("Config")
+            .field("path", &self.path)
+            .field("keys", &self.view.len())
+            .field("connections", &connections)
+            .field("encryption_key", &self.crypto.is_some())
+            .field("secret_issues", &self.issues.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Identifies a connection record across writes: by its `id`, or by its
+/// position when it has none.
+#[derive(Clone, PartialEq, Eq)]
+enum RecordKey {
+    Id(String),
+    Position(usize),
+}
+
+impl RecordKey {
+    fn of(record: &Map<String, Value>, position: usize) -> RecordKey {
+        match record.get("id").and_then(Value::as_str) {
+            Some(id) => RecordKey::Id(id.to_string()),
+            None => RecordKey::Position(position),
+        }
+    }
+}
+
+struct TrackedSecret {
+    record: RecordKey,
+    field: SecretField,
+    /// The value the view held (plaintext, or `""` when undecryptable).
+    view: Value,
+    /// The value the file held.
+    stored: Value,
+}
+
+impl Drop for TrackedSecret {
+    fn drop(&mut self) {
+        if let Value::String(plaintext) = &mut self.view {
+            plaintext.zeroize();
+        }
+    }
+}
+
+/// Visits `connections[].{sftp,smb}.password` in file order, the slots
+/// `applyToSensitive` in `electron/config.js` touches: a connection record
+/// that is an object, a section that is an object, a `password` key present.
+fn for_each_secret<E>(
+    view: &mut Map<String, Value>,
+    mut visit: impl FnMut(RecordKey, &str, SecretField, &mut Value) -> Result<(), E>,
+) -> Result<(), E> {
+    let Some(Value::Array(connections)) = view.get_mut("connections") else {
+        return Ok(());
+    };
+    for (position, connection) in connections.iter_mut().enumerate() {
+        let Value::Object(record) = connection else { continue };
+        let key = RecordKey::of(record, position);
+        let connection_id = record.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+        for field in SecretField::ALL {
+            let Some(Value::Object(section)) = record.get_mut(field.section()) else { continue };
+            let Some(slot) = section.get_mut("password") else { continue };
+            visit(key.clone(), &connection_id, field, slot)?;
+        }
+    }
+    Ok(())
+}
+
+/// JavaScript truthiness of a JSON value; a missing value is falsy.
+fn truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|number| number != 0.0),
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(_)) | Some(Value::Object(_)) => true,
+    }
+}
+
+/// `deepMerge` from `electron/config.js`, applied in place over the defaults:
+/// an object merges into an object already there; anything else replaces.
+/// Existing keys keep their position, new keys are appended.
+fn deep_merge(base: &mut Map<String, Value>, overrides: Map<String, Value>) {
+    for (key, value) in overrides {
+        match value {
+            Value::Object(nested) => match base.get_mut(&key) {
+                Some(Value::Object(existing)) => deep_merge(existing, nested),
+                _ => {
+                    base.insert(key, Value::Object(nested));
+                }
+            },
+            other => {
+                base.insert(key, other);
+            }
+        }
+    }
+}
+
+/// `migrateConfig` from `electron/config.js`.
+fn migrate_legacy(view: &mut Map<String, Value>) {
+    let has_local_folder = truthy(view.get("localFolder"));
+    if !has_local_folder && !truthy(view.get("watcher")) {
+        return;
+    }
+    if has_local_folder {
+        let or_default = |value: Option<&Value>, fallback: Value| match value {
+            None | Some(Value::Null) => fallback,
+            Some(value) => value.clone(),
+        };
+        let carried = [
+            ("localFolder", or_default(view.get("localFolder"), Value::Null)),
+            ("operation", or_default(view.get("operation"), json!("copy"))),
+            ("folderMode", or_default(view.get("folderMode"), json!("flat"))),
+            ("extensions", or_default(view.get("extensions"), json!([]))),
+        ];
+        if let Some(Value::Array(connections)) = view.get_mut("connections") {
+            if let Some(Value::Object(first)) = connections.first_mut() {
+                for (key, value) in carried {
+                    if !truthy(first.get(key)) {
+                        first.insert(key.to_string(), value);
+                    }
+                }
+            }
+        }
+        for key in ["localFolder", "operation", "folderMode", "extensions"] {
+            view.shift_remove(key);
+        }
+    }
+    view.shift_remove("watcher");
+}
+
+/// Splits a dotted key, refusing an empty key or an empty segment.
+fn split_key(key: &str) -> Result<Vec<&str>, ConfigError> {
+    let parts: Vec<&str> = key.split('.').collect();
+    if parts.iter().any(|part| part.is_empty()) {
+        return Err(ConfigError::InvalidKey(key.to_string()));
+    }
+    Ok(parts)
+}
+
+/// The assignment `setConfig()` makes: parents are created, and a parent
+/// that is not an object is replaced with an empty one.
+fn assign(view: &mut Map<String, Value>, parts: &[&str], value: Value) {
+    let Some((last, parents)) = parts.split_last() else { return };
+    let mut node = view;
+    for part in parents {
+        let child = node.entry(part.to_string()).or_insert(Value::Null);
+        if !child.is_object() {
+            *child = Value::Object(Map::new());
+        }
+        let Value::Object(next) = child else { return };
+        node = next;
+    }
+    node.insert(last.to_string(), value);
+}
+
+/// Writes `bytes` to `path` atomically: a temporary file in the same
+/// directory, flushed and synced, then renamed over `path`. The temporary
+/// file is removed if anything fails.
+fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(directory)?;
+    let file_name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let temporary = directory.join(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+
+    let result = (|| {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        rename_over(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// `fs::rename` replaces the target on every platform. On Windows a reader
+/// holding `config.json` open (the Electron build, an antivirus scan) makes
+/// the replace fail briefly with access denied, so it is retried a few times.
+fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        match fs::rename(from, to) {
+            Err(error) if cfg!(windows) && error.kind() == ErrorKind::PermissionDenied && attempt < 10 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn parse_saved(bytes: &[u8]) -> Result<Map<String, Value>, ConfigError> {
+    let text = bytes.strip_prefix(b"\xEF\xBB\xBF".as_slice()).unwrap_or(bytes);
+    match serde_json::from_slice::<Value>(text) {
+        Ok(Value::Object(saved)) => Ok(saved),
+        Ok(_) => Err(ConfigError::Parse("the top level is not a JSON object".to_string())),
+        // serde_json reports a position, never the text it failed on.
+        Err(error) => Err(ConfigError::Parse(format!("invalid JSON ({error})"))),
     }
 }
 
@@ -162,33 +415,125 @@ impl Config {
     /// its original stored string is written back unchanged by later saves
     /// unless that password is changed.
     pub fn load(path: &Path, crypto: Option<OsCrypt>) -> Result<Config, ConfigError> {
-        let _ = (path, crypto);
-        unimplemented!()
+        let mut view = defaults_map();
+        match fs::read(path) {
+            Ok(bytes) => {
+                deep_merge(&mut view, parse_saved(&bytes)?);
+                migrate_legacy(&mut view);
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(ConfigError::Io(error)),
+        }
+
+        let mut tracked = Vec::new();
+        let mut issues = Vec::new();
+        let _ = for_each_secret::<()>(&mut view, |record, connection_id, field, slot| {
+            let stored = slot.clone();
+            if let Value::String(text) = &stored {
+                if text.starts_with("enc:") {
+                    let decrypted = match &crypto {
+                        Some(crypto) => crypto.decrypt_value(text),
+                        None => Err(SecretError::KeyUnavailable),
+                    };
+                    *slot = Value::String(match decrypted {
+                        Ok(plaintext) => plaintext,
+                        Err(error) => {
+                            issues.push(SecretIssue { connection_id: connection_id.to_string(), field, error });
+                            String::new()
+                        }
+                    });
+                }
+            }
+            tracked.push(TrackedSecret { record, field, view: slot.clone(), stored });
+            Ok(())
+        });
+
+        Ok(Config { path: path.to_path_buf(), view, crypto, tracked, issues })
     }
 
     /// The file this config was loaded from and saves to.
     pub fn path(&self) -> &Path {
-        unimplemented!()
+        &self.path
+    }
+
+    /// The top-level value at `key`, borrowed.
+    fn view_value(&self, key: &str) -> Option<&Value> {
+        self.view.get(key)
+    }
+
+    /// The value a password gets in the file: an unchanged one keeps its
+    /// stored form; a changed one is encrypted, or kept in plaintext with
+    /// `warning` raised when there is no key.
+    fn stored_form(
+        &self,
+        record: &RecordKey,
+        field: SecretField,
+        current: &Value,
+        warning: &mut bool,
+    ) -> Result<Value, ConfigError> {
+        let unchanged = self
+            .tracked
+            .iter()
+            .find(|secret| secret.record == *record && secret.field == field && secret.view == *current);
+        if let Some(secret) = unchanged {
+            return Ok(secret.stored.clone());
+        }
+        match current {
+            Value::String(plaintext) if !plaintext.is_empty() => match &self.crypto {
+                Some(crypto) => crypto
+                    .encrypt_value(plaintext)
+                    .map(Value::String)
+                    .map_err(|error| ConfigError::Io(std::io::Error::other(error.to_string()))),
+                None => {
+                    *warning = true;
+                    Ok(current.clone())
+                }
+            },
+            other => Ok(other.clone()),
+        }
+    }
+
+    /// Serialises the view in its on-disk form and writes it atomically.
+    /// Returns the outcome plus the password tracking that matches what was
+    /// written.
+    fn write(&self) -> Result<(SetOutcome, Vec<TrackedSecret>), ConfigError> {
+        let mut disk = self.view.clone();
+        let mut tracked = Vec::new();
+        let mut warning = false;
+        for_each_secret(&mut disk, |record, _connection_id, field, slot| {
+            let stored = self.stored_form(&record, field, slot, &mut warning)?;
+            let view = std::mem::replace(slot, stored.clone());
+            tracked.push(TrackedSecret { record, field, view, stored });
+            Ok::<(), ConfigError>(())
+        })?;
+        let text = serde_json::to_string_pretty(&Value::Object(disk))
+            .map_err(|error| ConfigError::Io(std::io::Error::other(error.to_string())))?;
+        write_atomically(&self.path, text.as_bytes()).map_err(ConfigError::Io)?;
+        Ok((SetOutcome { encryption_warning: warning }, tracked))
     }
 
     /// The saved passwords that could not be decrypted on load, one entry per
     /// value, in file order. Empty when every secret decrypted or was
     /// plaintext.
     pub fn secret_issues(&self) -> &[SecretIssue] {
-        unimplemented!()
+        &self.issues
     }
 
     /// The whole merged view, passwords in plaintext (`getConfig()` with no
     /// key).
     pub fn get_all(&self) -> Value {
-        unimplemented!()
+        Value::Object(self.view.clone())
     }
 
     /// The value at a dotted path (`"browse.cacheMode"`), or `None` when any
     /// segment is missing or a parent is not an object (`getConfig(key)`).
     pub fn get(&self, key: &str) -> Option<Value> {
-        let _ = key;
-        unimplemented!()
+        let mut parts = key.split('.');
+        let mut node = self.view.get(parts.next()?)?;
+        for part in parts {
+            node = node.as_object()?.get(part)?;
+        }
+        Some(node.clone())
     }
 
     /// Sets a top-level key or dotted path and saves, with no allowlist
@@ -209,8 +554,19 @@ impl Config {
     /// On [`ConfigError::InvalidKey`] or a failed save the in-memory view is
     /// left as it was before the call.
     pub fn set(&mut self, key: &str, value: Value) -> Result<SetOutcome, ConfigError> {
-        let _ = (key, value);
-        unimplemented!()
+        let parts = split_key(key)?;
+        let previous = self.view.clone();
+        assign(&mut self.view, &parts, value);
+        match self.write() {
+            Ok((outcome, tracked)) => {
+                self.tracked = tracked;
+                Ok(outcome)
+            }
+            Err(error) => {
+                self.view = previous;
+                Err(error)
+            }
+        }
     }
 
     /// [`Config::set`] behind the renderer gate of `config:set` in
@@ -218,8 +574,12 @@ impl Config {
     /// [`CONFIG_SET_ALLOWLIST`], otherwise [`ConfigError::ForbiddenKey`] and
     /// neither the view nor the file changes.
     pub fn set_from_renderer(&mut self, key: &str, value: Value) -> Result<SetOutcome, ConfigError> {
-        let _ = (key, value);
-        unimplemented!()
+        let parts = split_key(key)?;
+        let top = parts[0];
+        if !CONFIG_SET_ALLOWLIST.contains(&top) {
+            return Err(ConfigError::ForbiddenKey(top.to_string()));
+        }
+        self.set(key, value)
     }
 
     /// Writes the current view to [`Config::path`] atomically (temporary file
@@ -227,6 +587,6 @@ impl Config {
     /// it is missing. Pretty-printed JSON with two-space indentation, keys in
     /// their original order, passwords in their stored form.
     pub fn save(&self) -> Result<SetOutcome, ConfigError> {
-        unimplemented!()
+        self.write().map(|(outcome, _tracked)| outcome)
     }
 }

@@ -20,6 +20,14 @@
 
 use std::path::Path;
 
+use aes_gcm::aead::rand_core::RngCore;
+use aes_gcm::aead::{Aead, KeyInit, OsRng};
+use aes_gcm::{Aes256Gcm, Key, Nonce};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use serde_json::Value;
+use zeroize::{Zeroize, Zeroizing};
+
 /// Which saved password of a connection record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretField {
@@ -67,26 +75,57 @@ pub enum SecretError {
     Unsupported,
 }
 
+impl SecretField {
+    /// Both fields, in the order they appear in a connection record.
+    pub(crate) const ALL: [SecretField; 2] = [SecretField::SftpPassword, SecretField::SmbPassword];
+
+    /// The connection record key holding this field's `password`.
+    pub(crate) fn section(self) -> &'static str {
+        match self {
+            SecretField::SftpPassword => "sftp",
+            SecretField::SmbPassword => "smb",
+        }
+    }
+}
+
 impl std::fmt::Display for SecretError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let _ = formatter;
-        unimplemented!()
+        let message = match self {
+            SecretError::LocalStateUnreadable => "the Local State file is missing, unreadable or not JSON",
+            SecretError::MissingKey => "the Local State file has no os_crypt.encrypted_key",
+            SecretError::InvalidKeyFormat => "os_crypt.encrypted_key in Local State is malformed",
+            SecretError::KeyUnwrapFailed => "Windows could not unwrap the saved-password key for this user",
+            SecretError::KeyUnavailable => "no saved-password key is available",
+            SecretError::InvalidEncoding => "a saved password is not valid base64",
+            SecretError::Tampered => "a saved password failed authentication (altered, or made with another key)",
+            SecretError::Undecryptable => "a saved password could not be decrypted",
+            SecretError::EncryptFailed => "encrypting a password failed",
+            SecretError::Unsupported => "saved-password encryption is only available on Windows",
+        };
+        formatter.write_str(message)
     }
 }
 
 impl std::error::Error for SecretError {}
 
+const ENC_PREFIX: &str = "enc:";
+const DPAPI_PREFIX: &[u8] = b"DPAPI";
+const V10_PREFIX: &[u8] = b"v10";
+const KEY_LENGTH: usize = 32;
+const NONCE_LENGTH: usize = 12;
+const TAG_LENGTH: usize = 16;
+
 /// The unwrapped OSCrypt key of one Electron profile.
 #[derive(Clone)]
 pub struct OsCrypt {
-    _private: (),
+    // Wiped from memory when the last copy is dropped.
+    key: Zeroizing<[u8; KEY_LENGTH]>,
 }
 
 impl std::fmt::Debug for OsCrypt {
     /// Must not print the key.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let _ = formatter;
-        unimplemented!()
+        formatter.write_str("OsCrypt { key: <redacted> }")
     }
 }
 
@@ -96,8 +135,39 @@ impl OsCrypt {
     /// `CryptUnprotectData`. Never writes Local State. On other platforms
     /// returns [`SecretError::Unsupported`].
     pub fn from_local_state(path: &Path) -> Result<OsCrypt, SecretError> {
-        let _ = path;
-        unimplemented!()
+        if !cfg!(windows) {
+            return Err(SecretError::Unsupported);
+        }
+        let bytes = std::fs::read(path).map_err(|_| SecretError::LocalStateUnreadable)?;
+        let local_state: Value = serde_json::from_slice(&bytes).map_err(|_| SecretError::LocalStateUnreadable)?;
+        let encoded = match local_state.get("os_crypt").and_then(|os_crypt| os_crypt.get("encrypted_key")) {
+            None | Some(Value::Null) => return Err(SecretError::MissingKey),
+            Some(Value::String(encoded)) => encoded,
+            Some(_) => return Err(SecretError::InvalidKeyFormat),
+        };
+        let wrapped = Zeroizing::new(BASE64.decode(encoded).map_err(|_| SecretError::InvalidKeyFormat)?);
+        let blob = wrapped.strip_prefix(DPAPI_PREFIX).ok_or(SecretError::InvalidKeyFormat)?;
+        let unwrapped = dpapi_unprotect(blob).ok_or(SecretError::KeyUnwrapFailed)?;
+        if unwrapped.len() != KEY_LENGTH {
+            return Err(SecretError::InvalidKeyFormat);
+        }
+        let mut key = Zeroizing::new([0u8; KEY_LENGTH]);
+        key.copy_from_slice(&unwrapped);
+        Ok(OsCrypt { key })
+    }
+
+    fn cipher(&self) -> Aes256Gcm {
+        Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(self.key.as_slice()))
+    }
+
+    /// `body` is everything after the `v10` prefix: nonce, ciphertext, tag.
+    fn decrypt_v10(&self, body: &[u8]) -> Result<String, SecretError> {
+        if body.len() < NONCE_LENGTH + TAG_LENGTH {
+            return Err(SecretError::Tampered);
+        }
+        let (nonce, sealed) = body.split_at(NONCE_LENGTH);
+        let plaintext = self.cipher().decrypt(Nonce::from_slice(nonce), sealed).map_err(|_| SecretError::Tampered)?;
+        utf8_or_wipe(plaintext)
     }
 
     /// Reads one stored value.
@@ -110,8 +180,18 @@ impl OsCrypt {
     /// Errors: [`SecretError::InvalidEncoding`], [`SecretError::Tampered`],
     /// [`SecretError::Undecryptable`]. Never panics on any input.
     pub fn decrypt_value(&self, stored: &str) -> Result<String, SecretError> {
-        let _ = stored;
-        unimplemented!()
+        let Some(encoded) = stored.strip_prefix(ENC_PREFIX) else {
+            return Ok(stored.to_string());
+        };
+        let payload = Zeroizing::new(BASE64.decode(encoded).map_err(|_| SecretError::InvalidEncoding)?);
+        match payload.strip_prefix(V10_PREFIX) {
+            Some(body) => self.decrypt_v10(body),
+            // Chromium hands any other payload to DPAPI directly.
+            None => {
+                let plaintext = dpapi_unprotect(&payload).ok_or(SecretError::Undecryptable)?;
+                utf8_or_wipe(plaintext.to_vec())
+            }
+        }
     }
 
     /// Encrypts a secret for the file: `"enc:" + base64("v10" ‖ nonce ‖
@@ -119,7 +199,67 @@ impl OsCrypt {
     /// format Electron `safeStorage.decryptString` reads. An empty string is
     /// returned as `""`, as `encryptValue` in `electron/config.js` does.
     pub fn encrypt_value(&self, plaintext: &str) -> Result<String, SecretError> {
-        let _ = plaintext;
-        unimplemented!()
+        if plaintext.is_empty() {
+            return Ok(String::new());
+        }
+        let mut nonce = [0u8; NONCE_LENGTH];
+        OsRng.try_fill_bytes(&mut nonce).map_err(|_| SecretError::EncryptFailed)?;
+        let sealed = self
+            .cipher()
+            .encrypt(Nonce::from_slice(&nonce), plaintext.as_bytes())
+            .map_err(|_| SecretError::EncryptFailed)?;
+        let mut payload = Vec::with_capacity(V10_PREFIX.len() + NONCE_LENGTH + sealed.len());
+        payload.extend_from_slice(V10_PREFIX);
+        payload.extend_from_slice(&nonce);
+        payload.extend_from_slice(&sealed);
+        Ok(format!("{ENC_PREFIX}{}", BASE64.encode(payload)))
     }
+}
+
+/// Takes ownership of decrypted bytes; when they are not UTF-8 they are wiped
+/// before the error is returned.
+fn utf8_or_wipe(bytes: Vec<u8>) -> Result<String, SecretError> {
+    String::from_utf8(bytes).map_err(|error| {
+        let mut bytes = error.into_bytes();
+        bytes.zeroize();
+        SecretError::Undecryptable
+    })
+}
+
+/// `CryptUnprotectData` for the current user, with UI prompts forbidden.
+/// `None` when DPAPI refuses the blob. The buffer DPAPI allocates is wiped
+/// and released with `LocalFree`; the caller gets a self-wiping copy.
+#[cfg(windows)]
+fn dpapi_unprotect(blob: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
+
+    if blob.is_empty() {
+        return None;
+    }
+    let length = u32::try_from(blob.len()).ok()?;
+    // DPAPI only reads the input; the cast to *mut is what the API type wants.
+    let input = CRYPT_INTEGER_BLOB { cbData: length, pbData: blob.as_ptr() as *mut u8 };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: `input` points at `blob`, which outlives the call; `output` is
+    // a valid out-parameter that DPAPI fills with a LocalAlloc'd buffer.
+    let result = unsafe { CryptUnprotectData(&input, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut output) };
+    if output.pbData.is_null() {
+        return None;
+    }
+    // SAFETY: on return DPAPI owns `output.cbData` bytes at `output.pbData`,
+    // which stay valid until the LocalFree below and are not used after it.
+    let copy = unsafe {
+        let buffer = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
+        let copy = Zeroizing::new(buffer.to_vec());
+        buffer.zeroize();
+        let _ = LocalFree(Some(HLOCAL(output.pbData as _)));
+        copy
+    };
+    result.ok().map(|_| copy)
+}
+
+#[cfg(not(windows))]
+fn dpapi_unprotect(_blob: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    None
 }

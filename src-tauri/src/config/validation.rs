@@ -7,6 +7,8 @@ use serde_json::Value;
 /// NUL byte and has no `..` segment. Dot-prefixed names (`..hidden`) are
 /// allowed; whitespace is not trimmed. Any non-string value is rejected.
 pub fn validate_remote_path(path: &Value) -> bool {
-    let _ = path;
-    unimplemented!()
+    match path.as_str() {
+        Some(text) => text.starts_with('/') && !text.contains('\0') && !text.split('/').any(|segment| segment == ".."),
+        None => false,
+    }
 }
