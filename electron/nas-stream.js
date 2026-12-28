@@ -247,12 +247,6 @@ export function createNasStreamServer({ poolGet, poolTouch, thumbsDir, toThumbna
       // Bail before doing any SFTP work so we don't waste a thumbnail slot.
       if (request.signal?.aborted) return new Response(null, { status: 499 })
 
-      const sftp = await poolGet(connId)
-      if (!sftp) {
-        return new Response('Connection not found or unavailable', { status: 404 })
-      }
-      poolTouch(connId)
-
       const mime        = mimeForPath(remotePath)
       const rangeHeader = request.headers.get('range')
       const isThumb     = url.searchParams.get('thumb') === '1'
@@ -260,6 +254,45 @@ export function createNasStreamServer({ poolGet, poolTouch, thumbsDir, toThumbna
       const CACHE       = 'private, max-age=300'
       const thumbPath   = thumbCachePath(thumbsDir, connId, remotePath)
       const fullPath    = fullCachePath(thumbsDir, connId, remotePath)
+      const wantsThumb  = isThumb && mime.startsWith('image/')
+
+      // A fresh cache entry is served before the connection pool is touched,
+      // so cached thumbnails and copies still show when the NAS is offline.
+      // The entry is served only when its stamped mtime proves it still
+      // matches the requested modified time; any uncertainty (unreadable
+      // stat, no v= on the request) falls through to a fresh read rather than
+      // risking stale bytes. ?bust=... discards the full-size copy first (used
+      // after overwrite-saves like the crop feature).
+      async function responseFromFreshCache() {
+        if (!wantsThumb && url.searchParams.has('bust')) {
+          await unlinkAsync(fullPath).catch(() => {})
+        }
+        const cachePath = wantsThumb ? thumbPath : fullPath
+        const freshness = await statCacheForFreshness(cachePath)
+        if (decideCacheAction({ ...freshness, requestedModified }) !== 'serve') return null
+        const cached = await readFileAsync(cachePath).catch(() => null)
+        if (!cached) return null
+        const headers = wantsThumb
+          ? { 'Content-Type': 'image/jpeg', 'Content-Length': String(cached.length), 'Cache-Control': CACHE }
+          : {
+              'Content-Type':   mime,
+              'Content-Length': String(cached.length),
+              'Accept-Ranges':  'bytes',
+              'Cache-Control':  CACHE,
+            }
+        return new Response(cached, { status: 200, headers })
+      }
+
+      if (!rangeHeader) {
+        const cachedResponse = await responseFromFreshCache()
+        if (cachedResponse) return cachedResponse
+      }
+
+      const sftp = await poolGet(connId)
+      if (!sftp) {
+        return new Response('Connection not found or unavailable', { status: 404 })
+      }
+      poolTouch(connId)
 
       // Range request — stat first to validate bounds and build Content-Range.
       // A Range the server cannot use is ignored and the file served whole.
@@ -295,26 +328,14 @@ export function createNasStreamServer({ poolGet, poolTouch, thumbsDir, toThumbna
         }
       }
 
-      // No Range + image thumbnail — serve from disk cache (resize on first hit)
-      if (mime.startsWith('image/') && isThumb) {
-        // Cache hit — serve without touching SFTP, but only when the cache's
-        // stamped mtime proves it still matches the requested modified time.
-        // Any uncertainty (unreadable stat, no v= on the request) falls
-        // through to regeneration rather than risking stale bytes.
-        const freshness = await statCacheForFreshness(thumbPath)
-        if (decideCacheAction({ ...freshness, requestedModified }) === 'serve') {
-          const cached = await readFileAsync(thumbPath).catch(() => null)
-          if (cached) {
-            return new Response(cached, {
-              status: 200,
-              headers: {
-                'Content-Type':  'image/jpeg',
-                'Cache-Control': CACHE,
-              },
-            })
-          }
-        }
+      // A Range that was ignored is a whole-file request like any other.
+      if (rangeHeader) {
+        const cachedResponse = await responseFromFreshCache()
+        if (cachedResponse) return cachedResponse
+      }
 
+      // No Range + image thumbnail — resize on a cache miss
+      if (wantsThumb) {
         // Cache miss — limit to 4 concurrent SFTP thumbnail downloads so the
         // SSH connection isn't overwhelmed by large folders.
         await thumbSem.acquire()
@@ -377,35 +398,31 @@ export function createNasStreamServer({ poolGet, poolTouch, thumbsDir, toThumbna
         })
       }
 
-      // No Range + full file (full-res image or non-image)
-      // Check the full-res disk cache first; on a miss, buffer from SFTP,
-      // persist both the full-res copy and (if absent) the thumbnail, then serve.
-      // If the request URL has ?bust=..., invalidate the disk cache so we read
-      // fresh bytes (used after overwrite-saves like the crop feature).
-      const bustRequest = url.searchParams.has('bust')
-      if (bustRequest) {
-        await unlinkAsync(fullPath).catch(() => {})
-      }
-      // Same freshness decision as the thumbnail branch above — bust already
-      // unlinked the cache, so statting it here reports cacheExists: false
-      // and decideCacheAction regenerates without needing a separate check.
-      const fullFreshness = await statCacheForFreshness(fullPath)
-      if (decideCacheAction({ ...fullFreshness, requestedModified }) === 'serve') {
-        const cached = await readFileAsync(fullPath).catch(() => null)
-        if (cached) {
-          return new Response(cached, {
-            status: 200,
-            headers: {
-              'Content-Type':   mime,
-              'Content-Length': String(cached.length),
-              'Accept-Ranges':  'bytes',
-              'Cache-Control':  CACHE,
-            },
-          })
-        }
-      }
+      // No Range + full file (full-res image or non-image). The size is
+      // stated up front so the browser can show progress and a truncated
+      // transfer is detectable.
+      const attrs = await statRemote(sftp, remotePath)
+      if (!attrs) return new Response('File not found', { status: 404 })
 
       const readStream = sftp.createReadStream(remotePath)
+
+      // Video and audio are never buffered or cached: they are large, and the
+      // media elements fetch them by Range anyway. A thumbnail request for one
+      // is just the file itself.
+      if (mime.startsWith('video/') || mime.startsWith('audio/')) {
+        return new Response(nodeStreamToReadable(readStream), {
+          status: 200,
+          headers: {
+            'Content-Type':   mime,
+            'Content-Length': String(attrs.size ?? 0),
+            'Accept-Ranges':  'bytes',
+            'Cache-Control':  CACHE,
+          },
+        })
+      }
+
+      // Buffer from SFTP while streaming to the caller, then persist the
+      // full-res copy and (if absent) the thumbnail.
       const body = nodeStreamToReadableWithCache(readStream, async (buf) => {
         try {
           await mkdirAsync(join(thumbsDir, connId, 'full'), { recursive: true })
@@ -434,9 +451,10 @@ export function createNasStreamServer({ poolGet, poolTouch, thumbsDir, toThumbna
       return new Response(body, {
         status: 200,
         headers: {
-          'Content-Type':  mime,
-          'Accept-Ranges': 'bytes',
-          'Cache-Control': CACHE,
+          'Content-Type':   mime,
+          'Content-Length': String(attrs.size ?? 0),
+          'Accept-Ranges':  'bytes',
+          'Cache-Control':  CACHE,
         },
       })
     } catch (err) {

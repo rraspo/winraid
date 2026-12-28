@@ -260,3 +260,16 @@ describe('the cache before the connection', () => {
     expect(response.status).toBe(404)
   })
 })
+
+describe('a thumbnail cache miss', () => {
+  it('downloads the image, serves the JPEG and stamps both cache files', async () => {
+    const { serve } = serverFor(fakeSftp({ '/m/a.png': Buffer.from('png-bytes') }))
+    const response = await serve(request('/m/a.png', { query: '?thumb=1&v=1700000000000' }))
+
+    expect(response.status).toBe(200)
+    expect(response.headers.get('Content-Type')).toBe('image/jpeg')
+    expect(await response.text()).toBe('thumb-jpeg')
+    expect(existsSync(thumbCachePath(thumbsDir, CONNECTION, '/m/a.png'))).toBe(true)
+    expect(existsSync(fullCachePath(thumbsDir, CONNECTION, '/m/a.png'))).toBe(true)
+  })
+})
