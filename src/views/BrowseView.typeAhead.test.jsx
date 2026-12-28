@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { createWinraidMock } from '../__mocks__/winraid'
 import BrowseView from './BrowseView'
@@ -73,7 +73,13 @@ afterEach(() => {
 // statements in a test. Sending the keys on frozen time removes the race:
 // no scheduled timer can fire between the keystrokes or before the
 // assertion, so the test measures the matching rule and nothing else.
-function typeOnFrozenTime(keys) {
+//
+// The listing arrives from a promise, so the row can be on screen before
+// React has run the effect that re-binds the key listener to the new list;
+// keys sent in that gap reach the old listener, which sees no entries. An
+// empty act() flushes pending effects first.
+async function typeOnFrozenTime(keys) {
+  await act(async () => {})
   vi.useFakeTimers()
   try {
     for (const key of keys) fireEvent.keyDown(document, { key })
@@ -123,7 +129,7 @@ describe('BrowseView — type-to-jump respects the filtered/sorted view', () => 
     // Typing runs on frozen time: the cursor clears itself 1.5s after a
     // match, so on a loaded machine real time could expire the cursor
     // before the assertion reads it.
-    typeOnFrozenTime(['f'])
+    await typeOnFrozenTime(['f'])
 
     const fileBRow = screen.getByText('file_b.txt').closest('.row')
     const fileARow = screen.getByText('file_a.txt').closest('.row')
@@ -162,7 +168,7 @@ describe('BrowseView — type-to-jump respects the filtered/sorted view', () => 
     // empties itself 700ms after a keystroke, so on a loaded machine real
     // time between the two keys would leave the buffer holding only "n",
     // which matches nothing.
-    typeOnFrozenTime(['a', 'n'])
+    await typeOnFrozenTime(['a', 'n'])
 
     const andaleRow = screen.getByText('Ándale.txt').closest('.row')
     expect(andaleRow.className).toContain('cursor')
