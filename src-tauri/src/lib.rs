@@ -3,12 +3,18 @@ mod browse;
 pub mod commands;
 pub mod config;
 pub mod desktop;
+pub mod disk_usage;
+pub mod editor;
+pub mod image_menu;
 pub mod media;
 mod media_runtime;
+pub mod pickers;
 pub mod remote;
+pub mod setup;
 pub mod shell;
 pub mod size;
 pub mod transfer;
+pub mod verify;
 pub mod watcher;
 
 use std::sync::Arc;
