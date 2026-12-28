@@ -41,7 +41,6 @@ export function createFakeNas() {
     mkdirCalls: [],
     putCalls: [],           // { local, remote, size } per upload started
     setstatCalls: [],
-    connectError: null,     // an Error (or (cfg) => Error|null) thrown by connection attempts while set
     setstatError: null,
     trashRefused: false,    // the recycle bin refuses, forcing an outright unlink
     trashed: [],
@@ -67,6 +66,20 @@ export function createFakeNas() {
     // Next upload runs the given behaviour (ctx) => Promise.
     scriptNext(behaviour) { nas.putScript.push(behaviour) },
   }
+  // A NAS that stops accepting connections (unreachable, sshd down, network
+  // gone) does not keep serving the links it already had: setting
+  // connectError drops them, so an open link cannot carry on as if nothing
+  // happened while every new connection attempt fails. The value is an Error
+  // (or (cfg) => Error|null) thrown by connection attempts while set.
+  let connectError = null
+  Object.defineProperty(nas, 'connectError', {
+    enumerable: true,
+    get: () => connectError,
+    set(value) {
+      connectError = value
+      if (value) nas.dropAll()
+    },
+  })
   return nas
 }
 
