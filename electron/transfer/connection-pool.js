@@ -6,20 +6,36 @@
 // separate pool for browsing, so a long upload never holds the session a
 // directory listing needs.
 //
+// Several jobs of one configured connection run at once over its single SSH
+// connection, each on its own session (an SFTP channel). One channel per job,
+// rather than all jobs sharing one channel, because:
+//  - an aborted SFTP write leaves its channel in an unknown state; with its
+//    own channel the cancelled job closes just that, and the jobs beside it
+//    carry on over the same connection;
+//  - every channel has its own SSH flow-control window, so parallel jobs add
+//    throughput instead of queueing behind one window.
+// OpenSSH allows 10 sessions per connection by default (MaxSessions), which
+// is why the engine caps transfers at once below that.
+//
 // Rules the pool keeps:
-//  - one connection per key, opened on first acquire and handed out again
-//    while it stays healthy; a second acquire of the same key waits for the
-//    lease in use to end, so a key never has two connections;
+//  - one connection per key, opened on first acquire; acquires that arrive
+//    while it is still being opened wait for that same handshake, so a key
+//    never has two connections and an unreachable NAS is dialled once;
+//  - every lease gets a session of its own; a released session is handed to
+//    the next lease, a discarded one is closed (its connection stays);
 //  - a connection is never handed out again once it errored, the server
-//    closed it, its lease discarded it (an aborted SFTP write leaves the
-//    channel in an unknown state) or the connection settings changed;
-//  - a connection that closes or errors while leased rejects the lease's
-//    `lost` promise with "Connection lost": a request pending on it may never
-//    get a reply, and the job must not wait for one;
-//  - closeIdle() ends connections unused for idleMs, measured with Date.now()
-//    so the caller's clock (and a test's fake one) decides when that is;
-//  - closeAll() ends idle connections at once and busy ones as their lease
-//    ends, including a connection still being opened when it was called.
+//    closed it, a lease retired it (an error that may mean the link itself
+//    broke) or the connection settings changed; a retired connection ends
+//    when its last lease does, so the jobs still on it are not cut off;
+//  - a connection that closes or errors rejects the `lost` promise of every
+//    lease on it with "Connection lost": a request pending on it may never get
+//    a reply, and no job must wait for one. A session that ends on its own
+//    rejects only its own lease's `lost`;
+//  - closeIdle() ends connections with no lease for idleMs, measured with
+//    Date.now() so the caller's clock (and a test's fake one) decides when;
+//  - closeAll() ends idle connections at once and busy ones when their last
+//    lease ends, including a connection still being opened when it was
+//    called; none of them is handed out again.
 
 export const IDLE_CLOSE_MS = 30_000
 
@@ -27,75 +43,108 @@ export const IDLE_CLOSE_MS = 30_000
  * @param {{ idleMs?: number }} [options]
  */
 export function createConnectionPool({ idleMs = IDLE_CLOSE_MS } = {}) {
-  const entries = new Map()   // key -> { client, session, signature, busy, lastUsed, generation }
-  const locks   = new Map()   // key -> promise that settles when the current lease ends
-  let generation = 0          // bumped by closeAll(); older connections end on release
+  const entries  = new Map()   // key -> the connection the next acquire uses
+  const retiring = new Set()   // connections handed out no more, ended at their last lease
+  const opening  = new Map()   // key -> { signature, promise } while a handshake runs
+  let generation = 0           // bumped by closeAll(); older connections are retired
 
-  function end(key, entry) {
-    if (entries.get(key) === entry) entries.delete(key)
+  function end(entry) {
+    entry.dead = true
+    if (entries.get(entry.key) === entry) entries.delete(entry.key)
+    retiring.delete(entry)
     try { entry.client.end() } catch { /* already closed */ }
   }
 
-  async function take(key, signature, open) {
-    const existing = entries.get(key)
-    if (existing && existing.signature === signature) return existing
-    if (existing) end(key, existing)
+  // Stops handing the connection out; it ends once no lease holds it.
+  function retire(entry) {
+    if (entries.get(entry.key) === entry) entries.delete(entry.key)
+    if (entry.leases.size === 0) end(entry)
+    else retiring.add(entry)
+  }
+
+  function connect(key, signature, open) {
+    const pending = opening.get(key)
+    if (pending && pending.signature === signature) return pending.promise
 
     // Taken before opening: a closeAll() that lands while the handshake is
-    // still running must still close this connection when its lease ends.
+    // still running must still close this connection when its leases end.
     const openedIn = generation
-    const opened = await open()
-    const entry = {
-      client: opened.client, session: opened.session, signature,
-      busy: false, lastUsed: Date.now(), generation: openedIn,
-      onLost: new Set(),   // the active lease's reject, while one is out
+    const promise = (async () => {
+      const opened = await open()
+      const entry = {
+        key, signature, client: opened.client, openSession: opened.openSession,
+        generation: openedIn, leases: new Set(), idleSessions: [],
+        lastUsed: Date.now(), dead: false,
+      }
+      // A link the server closed, or that failed, is forgotten at once, so an
+      // idle connection that died is replaced by the next acquire instead of
+      // failing the job handed it.
+      const forget = (cause) => {
+        entry.dead = true
+        if (entries.get(key) === entry) entries.delete(key)
+        retiring.delete(entry)
+        for (const lease of [...entry.leases]) lease.lose(cause)
+      }
+      entry.client.on('close', () => forget())
+      entry.client.on('error', (err) => forget(err))
+      if (openedIn === generation) {
+        const previous = entries.get(key)
+        if (previous) retire(previous)
+        entries.set(key, entry)
+      } else {
+        retiring.add(entry)
+      }
+      return entry
+    })()
+    opening.set(key, { signature, promise })
+    const clear = () => { if (opening.get(key)?.promise === promise) opening.delete(key) }
+    promise.then(clear, clear)
+    return promise
+  }
+
+  async function openSession(entry) {
+    const reused = entry.idleSessions.pop()
+    if (reused) return reused
+    const session = { value: null, close: null, dead: false, closing: false, lease: null }
+    const opened = await entry.openSession((cause) => {
+      if (session.closing) return
+      session.dead = true
+      entry.idleSessions = entry.idleSessions.filter((candidate) => candidate !== session)
+      session.lease?.lose(cause)
+    })
+    session.value = opened.session
+    session.close = () => {
+      session.closing = true
+      session.dead = true
+      try { opened.close() } catch { /* channel already gone */ }
     }
-    // A link the server closed, or that failed, is forgotten at once, so an
-    // idle connection that died is replaced by the next acquire instead of
-    // failing the job handed it.
-    const forget = (cause) => {
-      if (entries.get(key) === entry) entries.delete(key)
-      for (const lose of [...entry.onLost]) lose(cause)
-    }
-    entry.client.on('close', () => forget())
-    entry.client.on('error', (err) => forget(err))
-    entries.set(key, entry)
-    return entry
+    return session
   }
 
   /**
-   * Hands out the connection for `key`, opening it with `open` when there is
-   * none (or the settings changed). Exactly one of release() or discard()
-   * ends the lease; later calls are ignored. `lost` rejects with a
-   * "Connection lost" error if the connection closes or errors before then;
-   * race the work done on the lease against it.
+   * Hands out a session on the connection for `key`, opening the connection
+   * with `open` when there is none (or the settings changed). Exactly one of
+   * release(), discard() or retire() ends the lease; later calls are ignored.
+   * discard() closes the lease's session; retire() also stops handing the
+   * connection out. `lost`
+   * rejects with a "Connection lost" error if the connection or the session
+   * goes away before then; race the work done on the lease against it.
    *
    * @param {string}   key        the configured connection's id
    * @param {string}   signature  changes when the connection's settings change
-   * @param {() => Promise<{ client: object, session: object }>} open
-   *   client: ssh2-like (end(), on('close'|'error')); session: what the lease exposes
-   * @returns {Promise<{ session: object, lost: Promise<never>, release(): void, discard(): void }>}
+   * @param {() => Promise<{ client: object, openSession: Function }>} open
+   *   client: ssh2-like (end(), on('close'|'error'));
+   *   openSession(onLost): Promise<{ session, close() }> opens one session on
+   *   the client and calls onLost(cause?) if that session ends on its own
+   * @returns {Promise<{ session: object, lost: Promise<never>, release(): void, discard(): void, retire(): void }>}
    */
   async function acquire(key, signature, open) {
-    const previous = locks.get(key) ?? Promise.resolve()
-    let unlock
-    const current = previous.then(() => new Promise((resolve) => { unlock = resolve }))
-    locks.set(key, current)
-    await previous
-
-    const finish = () => {
-      if (locks.get(key) === current) locks.delete(key)
-      unlock()
+    let entry = entries.get(key)
+    if (entry && entry.signature !== signature) {
+      retire(entry)
+      entry = null
     }
-
-    let entry
-    try {
-      entry = await take(key, signature, open)
-    } catch (err) {
-      finish()
-      throw err
-    }
-    entry.busy = true
+    entry = entry ?? await connect(key, signature, open)
 
     let lose
     const lost = new Promise((_resolve, reject) => {
@@ -105,48 +154,63 @@ export function createConnectionPool({ idleMs = IDLE_CLOSE_MS } = {}) {
       ))
     })
     lost.catch(() => {})
-    entry.onLost.add(lose)
+    // Counted before the session opens, so a closeAll() or a settings change
+    // in the meantime does not end the connection under this lease.
+    const record = { lose }
+    entry.leases.add(record)
+
+    let session
+    try {
+      session = await openSession(entry)
+    } catch (err) {
+      entry.leases.delete(record)
+      if (retiring.has(entry) && entry.leases.size === 0) end(entry)
+      throw err
+    }
+    session.lease = record
     // Closed between the handshake and now: the lease is lost already.
-    if (entries.get(key) !== entry) lose()
+    if (entry.dead || session.dead) lose()
 
     let ended = false
-    const settle = (keep) => {
+    const settle = (outcome) => {
       if (ended) return
       ended = true
-      entry.onLost.delete(lose)
-      entry.busy = false
+      entry.leases.delete(record)
+      session.lease = null
       entry.lastUsed = Date.now()
-      if (!keep || entry.generation < generation || entries.get(key) !== entry) end(key, entry)
-      finish()
+      const reusable = outcome === 'keep' && !session.dead && !entry.dead && entries.get(key) === entry
+      if (reusable) entry.idleSessions.push(session)
+      else session.close()
+      if (outcome === 'retire' && !entry.dead) retire(entry)
+      else if (retiring.has(entry) && entry.leases.size === 0) end(entry)
     }
     return {
-      session: entry.session,
+      session: session.value,
       lost,
-      release: () => settle(true),
-      discard: () => settle(false),
+      release: () => settle('keep'),
+      discard: () => settle('discard'),
+      retire: () => settle('retire'),
     }
   }
 
-  /** Ends every connection that has not been used for idleMs; returns how many. */
+  /** Ends every connection with no lease for idleMs; returns how many. */
   function closeIdle() {
     const now = Date.now()
     let closed = 0
-    for (const [key, entry] of [...entries]) {
-      if (!entry.busy && now - entry.lastUsed >= idleMs) { end(key, entry); closed += 1 }
+    for (const entry of [...entries.values()]) {
+      if (entry.leases.size === 0 && now - entry.lastUsed >= idleMs) { end(entry); closed += 1 }
     }
     return closed
   }
 
-  /** Ends idle connections now and busy ones when their lease ends. */
+  /** Ends idle connections now and busy ones when their last lease ends. */
   function closeAll() {
     generation += 1
-    for (const [key, entry] of [...entries]) {
-      if (!entry.busy) end(key, entry)
-    }
+    for (const entry of [...entries.values()]) retire(entry)
   }
 
-  /** Open connections, idle or busy. */
-  const size = () => entries.size
+  /** Open connections, idle, busy or retiring. */
+  const size = () => entries.size + retiring.size
 
   return { acquire, closeIdle, closeAll, size }
 }

@@ -18,6 +18,8 @@ export function createAppTransferEngine() {
       if (!connectionId) return null
       return (getConfig().connections ?? []).find((connection) => connection.id === connectionId) ?? null
     },
+    // Read each time a slot frees, so a changed setting applies without a restart.
+    getConcurrency: () => getConfig().transferConcurrency,
     createBackend,
     notify,
     activity: pushActivity,

@@ -116,3 +116,11 @@ describe('setConfig — encryption unavailable', () => {
     expect(result?.warning).toBeFalsy()
   })
 })
+
+describe('defaults', () => {
+  it('transfers four files at once until the setting is changed', async () => {
+    const { getConfig } = await import('./config.js')
+
+    expect(getConfig('transferConcurrency')).toBe(4)
+  })
+})

@@ -136,6 +136,42 @@ describe('getNextPending', () => {
     }
     expect(queue.getNextPending()).toBeNull()
   })
+
+  it('returns the oldest PENDING job the filter accepts, skipping the ones it refuses', async () => {
+    const queue = await loadQueue()
+
+    const blockedId = queue.enqueue('/media/blocked.mkv')
+    vi.setSystemTime(new Date('2026-07-18T00:00:01Z'))
+    const nextId = queue.enqueue('/media/next.mkv')
+    vi.setSystemTime(new Date('2026-07-18T00:00:02Z'))
+    queue.enqueue('/media/newest.mkv')
+
+    expect(queue.getNextPending((job) => job.id !== blockedId).id).toBe(nextId)
+    expect(queue.getNextPending(() => false)).toBeNull()
+  })
+})
+
+// -------------------------------------------------------------------------
+// 3b. onPending — told when a job becomes PENDING
+// -------------------------------------------------------------------------
+describe('onPending', () => {
+  it('tells listeners when a job is queued or retried, until they unsubscribe', async () => {
+    const queue = await loadQueue()
+    const listener = vi.fn()
+    const unsubscribe = queue.onPending(listener)
+
+    const id = queue.enqueue('/media/a.mkv')
+    expect(listener).toHaveBeenCalledTimes(1)
+
+    queue.updateJob(id, { status: queue.STATUS.ERROR, errorMsg: 'boom' })
+    expect(listener).toHaveBeenCalledTimes(1)
+    queue.retryJob(id)
+    expect(listener).toHaveBeenCalledTimes(2)
+
+    unsubscribe()
+    queue.enqueue('/media/b.mkv')
+    expect(listener).toHaveBeenCalledTimes(2)
+  })
 })
 
 // -------------------------------------------------------------------------

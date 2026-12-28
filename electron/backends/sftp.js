@@ -41,16 +41,20 @@ async function transfer(cfg, pool, key, job, onProgress, opts = {}) {
   const { signal } = opts
   if (signal?.aborted) throw interruptedError()
   const lease = await pool.acquire(key, connectionSignature(cfg), async () => {
-    const opened = await connect(cfg)
+    // pinHostKeys: false — this runs in the transfer worker, which must not
+    // write the config (see createSshConnection). A key already pinned by the
+    // main process is still enforced here.
+    const client = await createSshConnection(cfg, { readyTimeout: 10_000, pinHostKeys: false })
     // One line per SSH connection, so a log shows how many a batch needed.
     log('info', `SFTP connection opened for transfers: ${cfg.host}:${cfg.port || 22}`)
-    return opened
+    return { client, openSession: (onLost) => openTransferChannel(client, onLost) }
   })
 
-  // Discarding the connection is what unblocks an upload stuck on a dead link;
-  // the race makes the transfer reject even if ssh2 never reports the close.
-  // An aborted SFTP write leaves the channel in an unknown state, so the
-  // connection is never handed to another job.
+  // Discarding the lease closes this job's SFTP channel, which is what
+  // unblocks an upload stuck on it; the race makes the transfer reject even if
+  // ssh2 never reports the close. An aborted SFTP write leaves the channel in
+  // an unknown state, so it is never handed to another job. The connection
+  // itself stays for the jobs running beside this one.
   let onAbort
   const aborted = new Promise((_resolve, reject) => {
     onAbort = () => { lease.discard(); reject(interruptedError()) }
@@ -68,7 +72,7 @@ async function transfer(cfg, pool, key, job, onProgress, opts = {}) {
     return result
   } catch (err) {
     if (leavesConnectionUsable(err, job)) lease.release()
-    else lease.discard()
+    else lease.retire()
     throw err
   } finally {
     signal?.removeEventListener('abort', onAbort)
@@ -77,7 +81,8 @@ async function transfer(cfg, pool, key, job, onProgress, opts = {}) {
 
 // A status reply from the SFTP server (numeric code: no such file, permission
 // denied, failure) or an error reading the local source leaves the link as it
-// was. Anything else may mean the link itself broke, so it is not reused.
+// was. Anything else may mean the link itself broke, so no new job gets it;
+// the jobs already on it run until they end, and it closes after the last.
 function leavesConnectionUsable(err, job) {
   return typeof err?.code === 'number' || (err?.path != null && err.path === job.srcPath)
 }
@@ -150,29 +155,33 @@ async function uploadJob(cfg, job, onProgress, opts, sftp) {
 // Connection
 // ---------------------------------------------------------------------------
 
-// Resolves the client (for the pool to watch and close) and the SFTP channel
-// opened on it, which every job leased from the pool reuses.
+// Opens one SFTP channel on a pooled connection for one job. A channel that
+// ends on its own (the server's sftp subsystem exiting) reports it through
+// onLost, so the job on it is requeued and the channel is not reused; the
+// connection and the other jobs' channels are left alone. ssh2's channel is
+// an EventEmitter; a plain channel object has no lifecycle of its own to
+// follow.
+function openTransferChannel(client, onLost) {
+  return new Promise((resolve, reject) => {
+    client.sftp((err, sftp) => {
+      if (err) return reject(err)
+      if (sftp instanceof EventEmitter) {
+        const lost = () => onLost()
+        sftp.once('end', lost)
+        sftp.once('close', lost)
+      }
+      resolve({ session: sftp, close: () => sftp.end() })
+    })
+  })
+}
+
+// Resolves the client and an SFTP channel on it, for a one-off session.
 async function connect(cfg) {
-  // Connection setup (config, tilde-expanded key, ready/error) is centralized
-  // in ssh-connection.js; here we just open the SFTP channel on top.
-  // pinHostKeys: false — this runs in the transfer worker, which must not write
-  // the config (see createSshConnection). A key already pinned by the main
-  // process is still enforced here.
   const conn = await createSshConnection(cfg, { readyTimeout: 10_000, pinHostKeys: false })
 
   return new Promise((resolve, reject) => {
     conn.sftp((err, sftp) => {
       if (err) { conn.end(); return reject(err) }
-      // The SFTP channel can end while its SSH connection stays up (the
-      // server's sftp subsystem exiting). Ending the connection with it lets
-      // the pool treat both the same: the job on it is requeued and the
-      // connection is not reused. ssh2's channel is an EventEmitter; a plain
-      // channel object has no lifecycle of its own to follow.
-      if (sftp instanceof EventEmitter) {
-        const endConnection = () => conn.end()
-        sftp.once('end', endConnection)
-        sftp.once('close', endConnection)
-      }
       resolve({ client: conn, session: sftp })
     })
   })
@@ -217,14 +226,18 @@ async function mkdirpRemote(sftp, remotePath) {
 // ---------------------------------------------------------------------------
 
 async function upload(sftp, localPath, remotePath, onProgress) {
-  const localStat = await stat(localPath)
-  const totalBytes = localStat.size
+  // Read alongside the upload, not before it: the source's size and times are
+  // only needed once bytes flow, and with several jobs running at once a
+  // filesystem round-trip ahead of the write would let them reach the server
+  // in an arbitrary order instead of the order they were started in.
+  const localStatRead = stat(localPath)
+  localStatRead.catch(() => {})
 
   await new Promise((resolve, reject) => {
     sftp.fastPut(localPath, remotePath, {
       // ssh2's fastPut step callback: (totalTransferred, chunkSize, totalSize)
       step: (transferred, _chunk, total) => {
-        onProgress(transferred, total ?? totalBytes)
+        onProgress(transferred, total)
       },
       // Increase concurrency for LAN transfers — default 64 is conservative
       concurrency: 8,
@@ -238,6 +251,7 @@ async function upload(sftp, localPath, remotePath, onProgress) {
   // Preserve source file timestamps on the remote — fastPut otherwise leaves
   // the remote file with the server's "now" as mtime/atime.
   try {
+    const localStat = await localStatRead
     await setSftpTimestamps(sftp, remotePath, {
       atimeMs: localStat.atimeMs,
       mtimeMs: localStat.mtimeMs,

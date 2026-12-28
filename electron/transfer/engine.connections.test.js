@@ -14,7 +14,8 @@ const STATUS = { PENDING: 'PENDING', TRANSFERRING: 'TRANSFERRING', DONE: 'DONE',
 function fakeQueue(jobs) {
   return {
     STATUS,
-    getNextPending: () => jobs.find((job) => job.status === STATUS.PENDING) ?? null,
+    getNextPending: (accept) => jobs.find((job) => job.status === STATUS.PENDING && accept(job)) ?? null,
+    onPending: () => () => {},
     updateJob: (id, patch) => Object.assign(jobs.find((job) => job.id === id), patch),
     listJobs: () => jobs,
     removeJob: vi.fn(),
@@ -40,7 +41,10 @@ function setup(jobCount = 1) {
     getConnection: () => ({ id: 'conn-1', type: 'sftp', name: 'Atlas' }),
     createBackend: async (_conn, { connections }) => ({
       async transfer() {
-        const lease = await connections.acquire('conn-1', 'sig', async () => ({ client: fakeClient(clients), session: {} }))
+        const lease = await connections.acquire('conn-1', 'sig', async () => ({
+          client: fakeClient(clients),
+          openSession: async () => ({ session: {}, close: () => {} }),
+        }))
         lease.release()
         return {}
       },

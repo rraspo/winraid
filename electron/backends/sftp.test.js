@@ -17,6 +17,8 @@ const state = vi.hoisted(() => ({
   connects:  0,    // how many SSH connections were opened
   client:    null, // the last SSH client opened
   channel:   null, // the last SFTP channel opened
+  channels:  0,    // how many SFTP channels were opened
+  channelsEnded: 0, // how many SFTP channels were closed by the backend
 }))
 
 // The SSH layer pins host keys, and the pin store reads the app
@@ -52,7 +54,9 @@ vi.mock('ssh2', async () => {
           }
         },
         fastPut: (...args) => state.fastPut(...args),
+        end: () => { state.channelsEnded++ },
       })
+      state.channels++
       callback(null, state.channel)
     }
     end() { state.ended++ }
@@ -166,9 +170,12 @@ describe('SFTP transfer — interruption', () => {
     state.statImpl  = () => { throw new Error('No such file') }
     state.mkdirImpl = () => {}
     state.ended     = 0
+    state.channelsEnded = 0
   })
 
-  it('closes the connection and rejects with ABORT_ERR when the signal aborts mid-upload', async () => {
+  // Only the job's own channel: other jobs may be running over the same
+  // connection.
+  it('closes the job\'s SFTP channel and rejects with ABORT_ERR when the signal aborts mid-upload', async () => {
     let uploadStarted
     const started = new Promise((resolve) => { uploadStarted = resolve })
     state.fastPut = vi.fn(() => uploadStarted())   // never calls back, like a dead link
@@ -180,7 +187,8 @@ describe('SFTP transfer — interruption', () => {
     controller.abort()
 
     await expect(result).rejects.toMatchObject({ code: 'ABORT_ERR' })
-    expect(state.ended).toBeGreaterThan(0)
+    expect(state.channelsEnded).toBe(1)
+    expect(state.ended).toBe(0)
   })
 })
 
@@ -195,6 +203,7 @@ describe('SFTP transfer — the pooled connection', () => {
     state.fastPut   = vi.fn((localPath, remotePath, opts, done) => done(null))
     state.connects  = 0
     state.ended     = 0
+    state.channels  = 0
   })
 
   it('runs consecutive jobs of a connection over one SSH connection and leaves it open', async () => {
@@ -234,7 +243,21 @@ describe('SFTP transfer — the pooled connection', () => {
     expect(state.connects).toBe(2)
   })
 
-  it('discards an aborted connection, so the next job does not inherit the half-written channel', async () => {
+  it('runs jobs at once over one SSH connection, each on its own SFTP channel', async () => {
+    const backend = createSftpBackend(CFG, freshPool())
+    const finishes = []
+    state.fastPut = vi.fn((localPath, remotePath, opts, done) => finishes.push(done))
+
+    const running = ['a.mkv', 'b.mkv', 'c.mkv'].map((name) => backend.transfer(job(name), vi.fn()))
+    await vi.waitFor(() => expect(finishes).toHaveLength(3))
+    finishes.forEach((done) => done(null))
+    await Promise.all(running)
+
+    expect(state.connects).toBe(1)
+    expect(state.channels).toBe(3)
+  })
+
+  it('gives the job after an aborted one a fresh channel on the same connection', async () => {
     const backend = createSftpBackend(CFG, freshPool())
     let uploadStarted
     const started = new Promise((resolve) => { uploadStarted = resolve })
@@ -249,7 +272,8 @@ describe('SFTP transfer — the pooled connection', () => {
     await expect(aborted).rejects.toMatchObject({ code: 'ABORT_ERR' })
     await backend.transfer(job('b.mkv'), vi.fn())
 
-    expect(state.connects).toBe(2)
+    expect(state.connects).toBe(1)
+    expect(state.channels).toBe(2)
   })
 
   it('opens a new connection when the connection settings changed', async () => {
@@ -314,18 +338,19 @@ describe('SFTP transfer — the connection closing under a pending request', () 
     await expect(pending).rejects.toThrow('Connection lost: read ECONNRESET')
   })
 
-  it('ends the SSH connection when the SFTP channel ends on its own, so the job on it is released', async () => {
+  it('releases the job when its SFTP channel ends on its own, and the next job gets a new connection', async () => {
     const backend = createSftpBackend(CFG, freshPool())
     let uploadStarted
     const started = new Promise((resolve) => { uploadStarted = resolve })
-    state.fastPut = vi.fn().mockImplementationOnce(() => uploadStarted())
+    state.fastPut = vi.fn()
+      .mockImplementationOnce(() => uploadStarted())   // never calls back
+      .mockImplementation((localPath, remotePath, opts, done) => done(null))
     const pending = backend.transfer(job('a.mkv'), vi.fn())
     await started
 
     state.channel.emit('end')
-    expect(state.ended).toBeGreaterThan(0)
-    // ssh2 reports the ended client with 'close'
-    state.client.emit('close')
     await expect(pending).rejects.toThrow('Connection lost')
+    await backend.transfer(job('b.mkv'), vi.fn())
+    expect(state.connects).toBe(2)
   })
 })

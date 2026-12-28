@@ -4,7 +4,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 const { transferMock } = vi.hoisted(() => ({ transferMock: vi.fn() }))
 
 // Mock all dependencies before importing worker
-vi.mock('../queue.js',  () => ({ getNextPending: vi.fn(), updateJob: vi.fn(), listJobs: vi.fn(() => []), STATUS: { PENDING: 'PENDING', TRANSFERRING: 'TRANSFERRING', DONE: 'DONE', ERROR: 'ERROR' } }))
+vi.mock('../queue.js',  () => ({ getNextPending: vi.fn(), onPending: vi.fn(() => () => {}), updateJob: vi.fn(), listJobs: vi.fn(() => []), STATUS: { PENDING: 'PENDING', TRANSFERRING: 'TRANSFERRING', DONE: 'DONE', ERROR: 'ERROR' } }))
 vi.mock('../config.js', () => ({ getConfig: vi.fn(() => ({ connections: [] })) }))
 vi.mock('../ipc-bridge.js', () => ({ init: vi.fn(), sendToRenderer: vi.fn(), notify: vi.fn() }))
 vi.mock('../logger.js', () => ({ log: vi.fn() }))
@@ -57,21 +57,19 @@ describe('worker pause / resume', () => {
     expect(getNextPending).toHaveBeenCalled()
   })
 
-  it('isProcessing guard takes priority over paused (in-flight jobs are not interrupted)', () => {
-    // The tick() function checks isProcessing before paused.
-    // This means pausing cannot retroactively cancel a job already being processed.
-    // We verify the guard order indirectly: when paused=false a tick reaches getNextPending,
-    // confirming that isProcessing (not paused) is what blocks further dequeuing mid-job.
+  it('never asks the store for more work while paused, with a job still running', async () => {
+    const job = { id: 'job-1', filename: 'test.txt', relPath: 'test.txt', connectionId: 'c1' }
+    getConfig.mockReturnValue({ connections: [{ id: 'c1', type: 'sftp', name: 'NAS', sftp: { remotePath: '/b' } }] })
+    transferMock.mockImplementationOnce(() => new Promise(() => {}))   // still running when paused
+    getNextPending.mockImplementation((accept) => (accept(job) ? job : null))
     transfer.start()
-    getNextPending.mockReturnValue({ id: 'job-1', filename: 'test.txt', connectionId: 'c1' })
-    // Not paused — tick runs normally and reaches getNextPending
-    vi.advanceTimersByTime(1000)
-    expect(getNextPending).toHaveBeenCalledTimes(1)
-    // Now pause. Subsequent ticks must not call getNextPending again.
+    await vi.advanceTimersByTimeAsync(0)
+    const callsBeforePause = getNextPending.mock.calls.length
+    expect(callsBeforePause).toBeGreaterThan(0)
+
     transfer.pause()
-    vi.advanceTimersByTime(2000)
-    // Call count must not have increased after pausing
-    expect(getNextPending).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(getNextPending).toHaveBeenCalledTimes(callsBeforePause)
   })
 })
 

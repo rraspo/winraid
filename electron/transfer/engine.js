@@ -2,6 +2,27 @@ import { shouldPruneEmptyDirs, deletesLocalAfterUpload } from '../folder-mode.js
 import { describeActivity, failureTitle } from '../activity-format.js'
 import { deleteLocalFile } from '../local-delete.js'
 import { createConnectionPool } from './connection-pool.js'
+import { transferConcurrency } from './concurrency.js'
+
+// The remote files a job may write: the path it is for and the one it
+// resolved to (a "name (n)" duplicate). Keys include the server, so two
+// configured connections pointing at the same share also never write one file
+// at once, and are lower-cased because an SMB share is case-insensitive;
+// over-matching only makes two jobs take turns.
+function remoteTargets(conn, job) {
+  const base = job.remoteDest ?? conn?.sftp?.remotePath ?? conn?.smb?.remotePath ?? ''
+  const server = conn?.sftp
+    ? `sftp:${conn.sftp.host}:${conn.sftp.port || 22}`
+    : conn?.smb ? `smb:${conn.smb.host}:${conn.smb.share}` : `id:${job.connectionId}`
+  return [job.relPath ?? job.filename, job.targetRelPath]
+    .filter((rel) => rel != null)
+    .map((rel) => remoteTargetKey(server, base, rel))
+}
+
+function remoteTargetKey(server, base, rel) {
+  const path = `${base}/${rel}`.replace(/\\/g, '/').replace(/\/+/g, '/')
+  return `${server}\0${path}`.toLowerCase()
+}
 
 // Remote directory a job's file lands in (for the upload activity's nav target).
 // Same base the backends write to: a drag-and-drop job lands under the folder
@@ -12,10 +33,13 @@ function uploadDestDir(conn, job) {
   return full.slice(0, full.lastIndexOf('/')) || '/'
 }
 
-const POLL_INTERVAL_MS = 800   // how often to check for new jobs when idle
+// Jobs start the moment a slot frees or one is queued; this poll is only the
+// fallback that notices a backoff running out and closes idle connections.
+const POLL_INTERVAL_MS = 800
 
-// A transfer the network cut off waits before the queue tries again: 5 s,
-// doubling up to a minute, so a NAS that is down is not dialled every tick.
+// A transfer the network cut off makes its configured connection wait before
+// trying again: 5 s, doubling up to a minute, so a NAS that is down is not
+// dialled every tick.
 const RETRY_BASE_MS = 5_000
 const RETRY_MAX_MS  = 60_000
 
@@ -74,14 +98,17 @@ async function removeEmptyDirs(watchRoot, filePath, log) {
 }
 
 /**
- * The transfer engine: polls the queue, uploads one job at a time through a
- * backend, and reports what happened as events. It owns scheduling, retry and
- * backoff, the delete-local follow-up and cancellation; it knows nothing about
- * Electron. Everything it touches is injected.
+ * The transfer engine: drains the queue, running up to transferConcurrency
+ * jobs at once through the backends, and reports what happened as events. It
+ * owns scheduling, retry and backoff, the delete-local follow-up and
+ * cancellation; it knows nothing about Electron. Everything it touches is
+ * injected.
  *
  * @param {object}   deps
- * @param {object}   deps.queue          queue store: getNextPending, updateJob, listJobs, removeJob, STATUS
+ * @param {object}   deps.queue          queue store: getNextPending(accept), onPending(listener), updateJob,
+ *                                       listJobs, removeJob, STATUS
  * @param {Function} deps.getConnection  (connectionId) => connection config | null
+ * @param {Function} [deps.getConcurrency] () => the transferConcurrency setting, read each time a slot frees
  * @param {Function} deps.createBackend  async (connection, { connections }) => { transfer(job, onProgress, options) }
  *                                       connections: the engine's own connection pool (connection-pool.js)
  * @param {Function} deps.notify         (title, body) desktop notification
@@ -101,21 +128,33 @@ async function removeEmptyDirs(watchRoot, filePath, log) {
  *             { jobId, job }                a running job marked cancelled
  *             { jobId, job, afterTransfer: true }  its transfer then ended
  */
-export function createTransferEngine({ queue, getConnection, createBackend, notify, activity, log }) {
+export function createTransferEngine({ queue, getConnection, getConcurrency = () => undefined, createBackend, notify, activity, log }) {
   const { STATUS } = queue
   const listeners = new Map()
 
-  let timer           = null   // setInterval handle
-  let isProcessing    = false  // mutex — prevents overlapping transfers
-  let paused          = false  // when true, tick skips dequeuing (in-flight job still finishes)
-  let inFlight        = null   // AbortController of the transfer running now
-  let inFlightJobId   = null   // the job that transfer belongs to
-  let retryAt         = 0      // no dequeuing before this time, after a network failure
-  let networkFailures = 0      // consecutive network failures, for the backoff
+  let timer          = null   // setInterval handle of the fallback poll
+  let unsubscribe    = null   // stops listening for newly pending jobs
+  let paused         = false  // no new job starts; the running ones finish
+  let drainScheduled = false
 
-  // SSH connections kept open between jobs, one per configured connection.
-  // Closed after 30 s without a job (checked on every poll), on stop(), and on
-  // interrupt().
+  // The jobs running now: jobId -> { job, controller, targets, outage,
+  // loginReported }.
+  const running = new Map()
+
+  // Per configured connection: { failures, retryAt, outage }. A network
+  // failure holds every job of that connection until retryAt; the others go
+  // on. `outage` counts the failures that set a wait: a job started before the
+  // latest one carried the same outage down with it and does not count again,
+  // so N workers losing one link wait 5 s, not 5 s * 2^(N-1).
+  const backoff = new Map()
+  const backoffOf = (connectionId) => {
+    if (!backoff.has(connectionId)) backoff.set(connectionId, { failures: 0, retryAt: 0, outage: 0 })
+    return backoff.get(connectionId)
+  }
+
+  // SSH connections kept open between jobs, one per configured connection,
+  // shared by that connection's running jobs. Closed after 30 s without a job
+  // (checked on every poll), on stop(), and on interrupt().
   const connections = createConnectionPool()
 
   function emit(event, payload) {
@@ -128,30 +167,34 @@ export function createTransferEngine({ queue, getConnection, createBackend, noti
     return () => listeners.get(event)?.delete(listener)
   }
 
-  /** Idempotent: starts the poll loop if it isn't already running. */
+  /** Idempotent: starts draining the queue if it isn't already. */
   function start() {
     if (timer) return
     timer = setInterval(tick, POLL_INTERVAL_MS)
+    unsubscribe = queue.onPending(wake)
     log('info', 'Transfer worker started.')
+    wake()
   }
 
   /**
-   * Stops the poll loop (app quit / watcher stop) and closes the engine's
-   * connections. A transfer already running finishes; its connection closes
-   * when it does.
+   * Stops draining (app quit / watcher stop) and closes the engine's
+   * connections. Transfers already running finish; their connection closes
+   * when the last of them does.
    */
   function stop() {
     if (timer) {
       clearInterval(timer)
       timer = null
     }
+    unsubscribe?.()
+    unsubscribe = null
     connections.closeAll()
     log('info', 'Transfer worker stopped.')
   }
 
   const isRunning = () => timer !== null
 
-  /** Prevents dequeuing new jobs. The in-flight job finishes normally. */
+  /** Prevents starting new jobs. The running ones finish normally. */
   function pause() {
     paused = true
     log('info', 'Transfer worker paused.')
@@ -160,23 +203,26 @@ export function createTransferEngine({ queue, getConnection, createBackend, noti
   function resume() {
     paused = false
     log('info', 'Transfer worker resumed.')
+    wake()
   }
 
   /**
-   * Aborts the transfer in flight (it goes back in the queue) and retries
-   * without waiting out the backoff. Used after the PC wakes, when the
-   * connection the transfer was using is gone even if nothing has noticed yet.
+   * Aborts every running transfer (they go back in the queue) and retries
+   * without waiting out any backoff. Used after the PC wakes, when the
+   * connections the transfers were using are gone even if nothing has
+   * noticed yet.
    */
   function interrupt(reason) {
-    retryAt = 0
-    networkFailures = 0
-    // Idle connections opened before the sleep are as dead as the one in
-    // flight; handing one to the next job would stall it until keepalives
-    // give up. They are reopened on demand.
+    backoff.clear()
+    // Idle connections opened before the sleep are as dead as the busy ones;
+    // handing one to the next job would stall it until keepalives give up.
+    // They are reopened on demand.
     connections.closeAll()
-    if (!inFlight) return
-    log('warn', `Interrupting the transfer in flight: ${reason}`)
-    inFlight.abort()
+    if (running.size > 0) {
+      log('warn', `Interrupting ${running.size} transfer(s) in flight: ${reason}`)
+      for (const slot of running.values()) slot.controller.abort()
+    }
+    wake()
   }
 
   /**
@@ -195,37 +241,77 @@ export function createTransferEngine({ queue, getConnection, createBackend, noti
     } else if (job.status === STATUS.TRANSFERRING) {
       queue.updateJob(jobId, { status: STATUS.ERROR, errorMsg: 'Cancelled' })
       emit('cancelled', { jobId, job: { ...job, status: STATUS.ERROR, errorMsg: 'Cancelled' } })
-      if (inFlightJobId === jobId) {
+      const slot = running.get(jobId)
+      if (slot) {
         log('info', `Aborting the cancelled transfer of ${job.filename}`)
-        inFlight.abort()
+        slot.controller.abort()
       }
     }
     return { ok: true }
   }
 
-  async function tick() {
+  function tick() {
     const closed = connections.closeIdle()
     if (closed > 0) log('info', `Closed ${closed} idle transfer connection(s).`)
-    if (isProcessing) return
-    if (paused) return
-    if (Date.now() < retryAt) return
+    drain()
+  }
 
-    const job = queue.getNextPending()
-    if (!job) return
+  // Deferred to a microtask: a caller that queues a job and then updates it
+  // (a resumed target path) in the same breath must finish before it starts.
+  function wake() {
+    if (drainScheduled) return
+    drainScheduled = true
+    queueMicrotask(() => {
+      drainScheduled = false
+      drain()
+    })
+  }
 
-    isProcessing = true
-    try {
-      await processJob(job)
-    } catch (err) {
-      // Unexpected error in the engine itself (not a backend error)
-      log('error', `Worker crash on job ${job.id.slice(0, 8)}: ${err.message}`)
-      markError(job, `Unexpected worker error: ${err.message}`)
-    } finally {
-      isProcessing = false
+  // Fills every free slot with the oldest job that may start now.
+  function drain() {
+    if (!timer || paused) return
+    const now = Date.now()
+    while (running.size < transferConcurrency(getConcurrency())) {
+      const job = queue.getNextPending((candidate) => mayStart(candidate, now))
+      if (!job) return
+      run(job)
     }
   }
 
-  async function processJob(job) {
+  // A job waits while its connection backs off, or while a running job may
+  // write the same remote file (two writers would interleave their bytes).
+  function mayStart(job, now) {
+    if (running.has(job.id)) return false
+    if ((backoff.get(job.connectionId)?.retryAt ?? 0) > now) return false
+    const targets = remoteTargets(getConnection(job.connectionId), job)
+    for (const slot of running.values()) {
+      if (slot.targets.some((target) => targets.includes(target))) return false
+    }
+    return true
+  }
+
+  function run(job) {
+    const slot = {
+      job,
+      controller: new AbortController(),
+      targets: remoteTargets(getConnection(job.connectionId), job),
+      outage: backoffOf(job.connectionId).outage,
+      loginReported: false,
+    }
+    running.set(job.id, slot)
+    processJob(job, slot)
+      .catch((err) => {
+        // Unexpected error in the engine itself (not a backend error)
+        log('error', `Worker crash on job ${job.id.slice(0, 8)}: ${err.message}`)
+        markError(job, `Unexpected worker error: ${err.message}`)
+      })
+      .finally(() => {
+        running.delete(job.id)
+        wake()
+      })
+  }
+
+  async function processJob(job, slot) {
     log('info', `Transferring: ${job.filename} [${job.connectionId?.slice(0, 8) ?? '?'}]`)
 
     markTransferring(job)
@@ -244,11 +330,9 @@ export function createTransferEngine({ queue, getConnection, createBackend, noti
       return
     }
 
-    inFlight = new AbortController()
-    inFlightJobId = job.id
     try {
       const result = await backend.transfer(job, makeProgressHandler(job), {
-        signal: inFlight.signal,
+        signal: slot.controller.signal,
         // Delete-local connections must never skip past or overwrite a remote
         // file this job did not write — the local source is about to be destroyed.
         protectPreexisting: deletesLocalAfterUpload(conn),
@@ -256,7 +340,10 @@ export function createTransferEngine({ queue, getConnection, createBackend, noti
         // The backend commits its resolved target (possibly a "name (n)"
         // duplicate) before the first byte, so a retry resumes the same path
         // instead of treating its own partial upload as a foreign duplicate.
-        onUploadStart: (targetRelPath) => queue.updateJob(job.id, { targetRelPath }),
+        onUploadStart: (targetRelPath) => {
+          queue.updateJob(job.id, { targetRelPath })
+          slot.targets.push(...remoteTargets(conn, { ...job, targetRelPath }))
+        },
       })
 
       if (result?.conflict) {
@@ -268,7 +355,7 @@ export function createTransferEngine({ queue, getConnection, createBackend, noti
         return
       }
 
-      networkFailures = 0
+      backoffOf(job.connectionId).failures = 0
       // A renamed upload landed under "name (n).ext" — report that name.
       const landedName = result?.renamedTo?.split('/').pop() ?? job.filename
       const completed = markDone(job, result?.skipped ? 'skipped' : 'done', landedName)
@@ -332,7 +419,7 @@ export function createTransferEngine({ queue, getConnection, createBackend, noti
         return
       }
       if (isNetworkError(err)) {
-        requeueAfterNetworkFailure(job, err)
+        requeueAfterNetworkFailure(job, slot, err)
         return
       }
       const errorAt    = Date.now()
@@ -343,21 +430,25 @@ export function createTransferEngine({ queue, getConnection, createBackend, noti
         ? `${remoteBase}/${job.relPath ?? job.filename}`.replace(/\/+/g, '/')
         : '?'
       markError(job, friendly, errorAt)
-      notify('Transfer failed', `${job.filename}: ${friendly}`)
       log('error', `Failed: ${job.filename} [${connName}] src=${job.srcPath} → ${remotePath} — ${err.message}`)
+      // Jobs that were running beside one whose login was rejected fail on the
+      // same rejection; that job's notification already spoke for them.
+      if (friendly === AUTH_FAILED && slot.loginReported) return
+      notify('Transfer failed', `${job.filename}: ${friendly}`)
       activity({ type: 'upload', level: 'error', connectionId: job.connectionId, title: failureTitle('upload'), detail: friendly, nav: null })
       if (friendly === AUTH_FAILED) failPendingAfterRejectedLogin(job, connName, errorAt)
-    } finally {
-      inFlight = null
-      inFlightJobId = null
     }
   }
 
   // A rejected login fails every job still waiting on that connection: trying
   // the same wrong password once per file can get the PC banned by the NAS.
   // One notification and activity entry (the failed job's) speak for all of
-  // them; each row shows the error. A job queued later tries again.
+  // them, including the jobs running beside it; each row shows the error. A
+  // job queued later tries again.
   function failPendingAfterRejectedLogin(job, connName, errorAt) {
+    for (const slot of running.values()) {
+      if (slot.job.connectionId === job.connectionId) slot.loginReported = true
+    }
     const waiting = queue.listJobs().filter((candidate) =>
       candidate.status === STATUS.PENDING && candidate.connectionId === job.connectionId && candidate.id !== job.id)
     for (const pending of waiting) markError(pending, AUTH_FAILED, errorAt)
@@ -367,17 +458,20 @@ export function createTransferEngine({ queue, getConnection, createBackend, noti
   }
 
   // Puts the job back at PENDING (the next attempt resumes the same target path)
-  // and holds the queue for a growing pause. An interrupt asked for on purpose
-  // clears the pause itself, so it retries straight away.
-  function requeueAfterNetworkFailure(job, err) {
-    const interrupted = err?.code === 'ABORT_ERR'
-    if (!interrupted) {
-      networkFailures += 1
-      retryAt = Date.now() + Math.min(RETRY_BASE_MS * 2 ** (networkFailures - 1), RETRY_MAX_MS)
+  // and holds its connection's jobs for a growing pause. An interrupt asked
+  // for on purpose (this engine aborted the transfer) clears the pause itself,
+  // so it retries straight away; an abort the link reported is an outage.
+  function requeueAfterNetworkFailure(job, slot, err) {
+    const interrupted = slot.controller.signal.aborted
+    const state = backoffOf(job.connectionId)
+    if (!interrupted && slot.outage === state.outage) {
+      state.outage += 1
+      state.failures += 1
+      state.retryAt = Date.now() + Math.min(RETRY_BASE_MS * 2 ** (state.failures - 1), RETRY_MAX_MS)
     }
     queue.updateJob(job.id, { status: STATUS.PENDING, progress: 0 })
     emit('requeued', { job: { ...job, status: STATUS.PENDING, progress: 0 } })
-    const wait = interrupted ? 'now' : `in ${Math.round((retryAt - Date.now()) / 1000)} s`
+    const wait = interrupted || state.retryAt <= Date.now() ? 'now' : `in ${Math.round((state.retryAt - Date.now()) / 1000)} s`
     log('warn', `Connection lost during ${job.filename}, will retry ${wait}: ${err.message}`)
   }
 

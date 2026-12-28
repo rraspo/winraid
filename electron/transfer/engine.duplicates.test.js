@@ -14,6 +14,7 @@ const { unlinkMock, transferMock } = vi.hoisted(() => ({
 
 vi.mock('../queue.js', () => ({
   getNextPending: vi.fn(),
+  onPending: vi.fn(() => () => {}),
   updateJob: vi.fn(),
   listJobs: vi.fn(() => []),
   STATUS: { PENDING: 'PENDING', TRANSFERRING: 'TRANSFERRING', DONE: 'DONE', ERROR: 'ERROR' },

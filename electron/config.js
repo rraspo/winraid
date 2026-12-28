@@ -1,6 +1,7 @@
 import { app, safeStorage } from 'electron'
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'fs'
 import { join } from 'path'
+import { DEFAULT_TRANSFER_CONCURRENCY } from './transfer/concurrency.js'
 
 // ---------------------------------------------------------------------------
 // Credential encryption — connection passwords are encrypted on disk using
@@ -70,6 +71,8 @@ const DEFAULTS = {
   // Ids of connections whose watcher the user explicitly stopped. Main owns
   // it (renderer cannot write it): everything not listed auto-starts at launch.
   stoppedWatchers:    [],
+  // How many files transfer at once (clamped to 1..8 where it is read).
+  transferConcurrency: DEFAULT_TRANSFER_CONCURRENCY,
 }
 
 // ---------------------------------------------------------------------------

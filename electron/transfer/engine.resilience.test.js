@@ -6,7 +6,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
 const { transferMock } = vi.hoisted(() => ({ transferMock: vi.fn() }))
 
-vi.mock('../queue.js',  () => ({ getNextPending: vi.fn(), updateJob: vi.fn(), listJobs: vi.fn(() => []), STATUS: { PENDING: 'PENDING', TRANSFERRING: 'TRANSFERRING', DONE: 'DONE', ERROR: 'ERROR' } }))
+vi.mock('../queue.js',  () => ({ getNextPending: vi.fn(), onPending: vi.fn(() => () => {}), updateJob: vi.fn(), listJobs: vi.fn(() => []), STATUS: { PENDING: 'PENDING', TRANSFERRING: 'TRANSFERRING', DONE: 'DONE', ERROR: 'ERROR' } }))
 vi.mock('../config.js', () => ({ getConfig: vi.fn() }))
 vi.mock('../ipc-bridge.js', () => ({ init: vi.fn(), sendToRenderer: vi.fn(), notify: vi.fn() }))
 vi.mock('../logger.js', () => ({ log: vi.fn() }))
@@ -82,7 +82,8 @@ describe('worker — transfers interrupted by the network', () => {
   })
 
   it('waits before trying again, so a NAS that is down is not hammered', async () => {
-    getNextPending.mockReturnValue({ ...JOB })
+    // The store hands out the job whenever the engine would take it.
+    getNextPending.mockImplementation((accept) => (accept({ ...JOB }) ? { ...JOB } : null))
     transferMock.mockRejectedValue(networkError('ECONNREFUSED'))
 
     transfer.start()
@@ -97,7 +98,13 @@ describe('worker — transfers interrupted by the network', () => {
   })
 
   it('interruptTransfer aborts the transfer in flight and retries it at once', async () => {
-    getNextPending.mockReturnValueOnce({ ...JOB }).mockReturnValueOnce({ ...JOB }).mockReturnValue(null)
+    // Handed out twice (the first run, then its retry), each time the engine would take it.
+    let handOuts = 2
+    getNextPending.mockImplementation((accept) => {
+      if (handOuts === 0 || !accept({ ...JOB })) return null
+      handOuts -= 1
+      return { ...JOB }
+    })
     let signal
     transferMock
       .mockImplementationOnce((_job, _progress, opts) => {

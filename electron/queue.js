@@ -137,6 +137,7 @@ export function enqueue(srcPath, opts = {}) {
   persist()
 
   log('info', `Queued: ${filename} (${id.slice(0, 8)})`)
+  announcePending()
   return id
 }
 
@@ -149,15 +150,34 @@ export function listJobs() {
 }
 
 /**
- * Returns the oldest PENDING job, or null if the queue is idle.
+ * Returns the oldest PENDING job that `accept` takes, or null if there is none.
+ * @param {(job: object) => boolean} [accept]
  * @returns {object|null}
  */
-export function getNextPending() {
+export function getNextPending(accept = () => true) {
   return (
     jobs()
       .filter((j) => j.status === STATUS.PENDING)
-      .sort((a, b) => a.createdAt - b.createdAt)[0] ?? null
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .find((j) => accept(j)) ?? null
   )
+}
+
+// Told whenever a job becomes PENDING (queued, or retried), so the transfer
+// engine starts it at once instead of on its next poll.
+const _pendingListeners = new Set()
+
+/**
+ * @param {() => void} listener
+ * @returns {() => void} unsubscribe
+ */
+export function onPending(listener) {
+  _pendingListeners.add(listener)
+  return () => _pendingListeners.delete(listener)
+}
+
+function announcePending() {
+  for (const listener of [..._pendingListeners]) listener()
 }
 
 /**
@@ -216,6 +236,7 @@ export function retryJob(id) {
   job.retries += 1
   persist()
   log('info', `Retrying job ${id.slice(0, 8)} (attempt ${job.retries})`)
+  announcePending()
 }
 
 /**

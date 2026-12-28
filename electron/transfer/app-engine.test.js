@@ -7,7 +7,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 const { transferMock } = vi.hoisted(() => ({ transferMock: vi.fn() }))
 
 vi.mock('../queue.js', () => ({
-  getNextPending: vi.fn(), updateJob: vi.fn(), listJobs: vi.fn(() => []), removeJob: vi.fn(),
+  getNextPending: vi.fn(), onPending: vi.fn(() => () => {}), updateJob: vi.fn(), listJobs: vi.fn(() => []), removeJob: vi.fn(),
   STATUS: { PENDING: 'PENDING', TRANSFERRING: 'TRANSFERRING', DONE: 'DONE', ERROR: 'ERROR' },
 }))
 vi.mock('../config.js', () => ({ getConfig: vi.fn() }))
@@ -95,6 +95,29 @@ describe('transfer engine events reach the renderer', () => {
     expect(transfer.cancel('nope')).toEqual({ ok: false, error: 'job not found' })
     expect(updateJob).not.toHaveBeenCalled()
     expect(sendToRenderer).not.toHaveBeenCalled()
+  })
+
+  it('runs as many transfers at once as the transferConcurrency setting says, read live', async () => {
+    const jobs = ['a', 'b', 'c'].map((name) => ({ ...JOB, id: `job-${name}`, filename: `${name}.txt`, relPath: `${name}.txt` }))
+    getNextPending.mockImplementation((accept) => jobs.find((job) => accept(job)) ?? null)
+    transferMock.mockImplementation(() => new Promise(() => {}))   // all still running
+    getConfig.mockReturnValue({
+      transferConcurrency: 2,
+      connections: [{ id: 'conn-1', type: 'sftp', name: 'NAS', sftp: { remotePath: '/b' } }],
+    })
+    const startedIds = () => updateJob.mock.calls
+      .filter(([, patch]) => patch.status === 'TRANSFERRING')
+      .map(([id]) => id)
+    transfer.start()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(startedIds()).toEqual(['job-a', 'job-b'])
+
+    getConfig.mockReturnValue({
+      transferConcurrency: 3,
+      connections: [{ id: 'conn-1', type: 'sftp', name: 'NAS', sftp: { remotePath: '/b' } }],
+    })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(startedIds()).toEqual(['job-a', 'job-b', 'job-c'])
   })
 
   it('stops delivering to a listener that unsubscribed', async () => {
