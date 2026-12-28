@@ -11,6 +11,9 @@ pub enum MemoryTarget {
 
 /// A visible window keeps its normal footprint; a hidden one is trimmed.
 pub fn memory_target(window_visible: bool) -> MemoryTarget {
-    let _ = window_visible;
-    MemoryTarget::Normal
+    if window_visible {
+        MemoryTarget::Normal
+    } else {
+        MemoryTarget::Low
+    }
 }

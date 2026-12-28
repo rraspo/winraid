@@ -23,6 +23,7 @@ use crate::desktop::activity::{activity_file, ActivityStore};
 use crate::desktop::autostart::{carry_over_autostart, AutostartCall, ElectronLoginItem, AUTOSTART_CARRIED_KEY};
 use crate::desktop::clock::SystemClock;
 use crate::desktop::logger::{LogError, LogLevel, Logger};
+use crate::desktop::memory::{memory_target, MemoryTarget};
 use crate::desktop::notifications::{notification_for, notify, DesktopNotification, Notifier, NotifyEvent};
 use crate::desktop::tray::{
     flyout_reveal, on_close_requested, position_flyout, tray_action, CloseDecision, Rect, TrayAction, TrayGesture,
@@ -212,6 +213,36 @@ fn guarded<'a, R: Runtime, M: Manager<R>>(
         })
 }
 
+/// Asks WebView2 to trim (hidden) or restore (shown) the window's memory use.
+/// Runtimes without the interface, and other platforms, ignore the request.
+fn set_memory_target<R: Runtime>(window: &WebviewWindow<R>, visible: bool) {
+    #[cfg(windows)]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        use windows::core::Interface;
+
+        let level = match memory_target(visible) {
+            MemoryTarget::Normal => COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+            MemoryTarget::Low => COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        };
+        let _ = window.with_webview(move |webview| {
+            // SAFETY: the controller is a live COM object owned by the window,
+            // and this closure runs on the thread that created it.
+            unsafe {
+                if let Ok(core) = webview.controller().CoreWebView2() {
+                    if let Ok(core) = core.cast::<ICoreWebView2_19>() {
+                        let _ = core.SetMemoryUsageTargetLevel(level);
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = (window, visible);
+}
+
 /// Creates the main window from its `tauri.conf.json` entry, hidden when the
 /// launch starts in the tray, with close-to-tray and the maximize event.
 pub fn create_main_window<R: Runtime>(app: &AppHandle<R>, start_hidden: bool) -> tauri::Result<WebviewWindow<R>> {
@@ -224,6 +255,7 @@ pub fn create_main_window<R: Runtime>(app: &AppHandle<R>, start_hidden: bool) ->
         .cloned()
         .unwrap_or_default();
     let window = guarded(WebviewWindowBuilder::from_config(app, &config)?, app).visible(!start_hidden).build()?;
+    set_memory_target(&window, !start_hidden);
 
     let maximized = Arc::new(AtomicBool::new(window.is_maximized().unwrap_or(false)));
     let watched = window.clone();
@@ -240,6 +272,7 @@ pub fn create_main_window<R: Runtime>(app: &AppHandle<R>, start_hidden: bool) ->
             if on_close_requested(quitting) == CloseDecision::HideToTray {
                 api.prevent_close();
                 let _ = watched.hide();
+                set_memory_target(&watched, false);
             }
         }
         _ => {}
@@ -373,13 +406,19 @@ pub fn apply_effects<R: Runtime>(app: &AppHandle<R>, effects: Vec<WindowEffect>)
                 let _ = main.as_ref().map(WebviewWindow::unminimize);
             }
             WindowEffect::ShowMain => {
-                let _ = main.as_ref().map(WebviewWindow::show);
+                if let Some(main) = main.as_ref() {
+                    let _ = main.show();
+                    set_memory_target(main, true);
+                }
             }
             WindowEffect::FocusMain => {
                 let _ = main.as_ref().map(WebviewWindow::set_focus);
             }
             WindowEffect::HideMain => {
-                let _ = main.as_ref().map(WebviewWindow::hide);
+                if let Some(main) = main.as_ref() {
+                    let _ = main.hide();
+                    set_memory_target(main, false);
+                }
             }
             WindowEffect::PositionFlyout => {
                 if let Some(flyout) = flyout.as_ref() {
