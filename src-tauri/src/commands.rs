@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -17,6 +17,7 @@ use crate::desktop::renderer_log::format_renderer_log;
 use crate::desktop::system::{fetchable_url, normalize_system_accent};
 use crate::desktop::tray::{tray_command_effects, TrayCommand};
 use crate::shell::{self, ActivityState, LogState, OkReply};
+use crate::transfer::runtime::TransferRuntime;
 use crate::remote::clipboard::{should_clear_clipboard_for_connections_change, ClipboardStore};
 use crate::watcher::service::WatchService;
 use crate::watcher::{
@@ -102,6 +103,18 @@ pub const PORTED: &[&str] = &[
     "size_save_cache",
     "backup_run",
     "backup_cancel",
+    "queue_list",
+    "queue_stats",
+    "queue_reduce_completed",
+    "queue_retry",
+    "queue_remove",
+    "queue_clear_done",
+    "queue_clear_stale",
+    "queue_enqueue_batch",
+    "queue_drop_upload",
+    "queue_cancel",
+    "queue_pause",
+    "queue_resume",
 ];
 
 #[derive(Debug, Serialize)]
@@ -599,6 +612,11 @@ pub fn watcher_start(
     };
     let _ = service.start(&id, &folder);
     save_stopped_watchers(&app, &store, with_watch_intent(stopped_watchers(&store).as_deref(), &id, true));
+    // Kick the worker for any PENDING jobs that were skipped while the
+    // watcher was stopped.
+    if let Some(runtime) = app.try_state::<Arc<TransferRuntime>>() {
+        runtime.kick_pending();
+    }
     json!({ "ok": true })
 }
 
@@ -623,11 +641,13 @@ pub fn watcher_list(service: State<'_, WatchService>) -> Value {
     service.states_json()
 }
 
-/// Stops every watcher. The Electron handler also stops the transfer
-/// engine, which this build does not have yet.
+/// Stops every watcher and the transfer engine (closing its connections).
 #[tauri::command]
-pub fn watcher_pause_all(service: State<'_, WatchService>) -> Value {
+pub fn watcher_pause_all(app: AppHandle, service: State<'_, WatchService>) -> Value {
     service.stop_all();
+    if let Some(runtime) = app.try_state::<Arc<TransferRuntime>>() {
+        runtime.engine.stop();
+    }
     json!({ "ok": true })
 }
 
@@ -647,6 +667,9 @@ pub fn watcher_resume_all(app: AppHandle, store: State<'_, ConfigStore>, service
     let still_stopped =
         stopped_watchers(&store).unwrap_or_default().into_iter().filter(|id| !started.contains(id.as_str())).collect();
     save_stopped_watchers(&app, &store, still_stopped);
+    if let Some(runtime) = app.try_state::<Arc<TransferRuntime>>() {
+        runtime.engine.start();
+    }
     let _ = app.emit("watcher:status", service.states_json());
     json!({
         "ok": true,

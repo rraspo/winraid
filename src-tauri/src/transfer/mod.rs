@@ -21,8 +21,8 @@
 //! itself: the engine, the pool and the queue read [`Clock::now_ms`], and the
 //! host calls [`engine::Engine::poll`] every [`engine::POLL_INTERVAL_MS`] and
 //! [`queue::JobQueue::persist_due`] while the app runs
-//! ([`engine::spawn_poll_loop`] does both in the app). A test moves a fake
-//! clock and calls the same two methods.
+//! ([`engine::spawn_ticker`] drives both in the app, from [`runtime`]). A test
+//! moves a fake clock and calls the same two methods.
 
 pub mod activity;
 pub mod backend;
@@ -39,6 +39,7 @@ pub mod queue;
 pub mod queue_data;
 pub mod sftp;
 pub mod sink;
+pub mod runtime;
 pub mod smb;
 
 /// Writes one log line.

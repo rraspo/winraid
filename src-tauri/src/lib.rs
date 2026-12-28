@@ -95,6 +95,18 @@ pub fn run() {
         size::commands::size_save_cache,
         backup::commands::backup_run,
         backup::commands::backup_cancel,
+        transfer::runtime::queue_list,
+        transfer::runtime::queue_stats,
+        transfer::runtime::queue_reduce_completed,
+        transfer::runtime::queue_retry,
+        transfer::runtime::queue_remove,
+        transfer::runtime::queue_clear_done,
+        transfer::runtime::queue_clear_stale,
+        transfer::runtime::queue_enqueue_batch,
+        transfer::runtime::queue_drop_upload,
+        transfer::runtime::queue_cancel,
+        transfer::runtime::queue_pause,
+        transfer::runtime::queue_resume,
     ];
 
     let app = tauri::Builder::default()
@@ -179,8 +191,17 @@ pub fn run() {
             shell::carry_over_autostart_once(&handle);
             shell::whats_new_on_launch(&handle, start_hidden);
             shell::start_activity_flusher(&handle);
-            app.manage(watch_service(&handle));
+            // Jobs left PENDING by the last session resume from queue.json,
+            // the file the Electron build writes too.
+            let transfer = user_data.as_deref().ok().map(|dir| Arc::new(transfer::runtime::TransferRuntime::open(&handle, dir)));
+            if let Some(runtime) = &transfer {
+                app.manage(runtime.clone());
+            }
+            app.manage(watch_service(&handle, transfer.as_ref()));
             commands::launch_watchers(&handle);
+            if let Some(runtime) = &transfer {
+                runtime.kick_pending();
+            }
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -191,35 +212,56 @@ pub fn run() {
             if let Some(service) = handle.try_state::<watcher::service::WatchService>() {
                 service.shutdown();
             }
+            if let Some(runtime) = handle.try_state::<Arc<transfer::runtime::TransferRuntime>>() {
+                runtime.shutdown();
+            }
             shell::flush_activity(handle);
             shell::log(handle, LogLevel::Info, "WinRaid quit");
         }
     });
 }
 
+/// Takes detected files when there is no queue to put them in (the settings
+/// folder could not be located, so no connection exists either).
+struct UnavailableSink(watcher::service::LogFn);
+
+impl watcher::service::FileReadySink for UnavailableSink {
+    fn file_ready(&mut self, file: watcher::service::FileReady) {
+        (self.0)(LogLevel::Error, &format!("The transfer queue is unavailable; not queued: {}", file.rel_path));
+    }
+}
+
 /// The folder watcher, logging through the desktop logger and handing
-/// detected files to the pending-engine sink until the transfer engine takes
-/// them.
-fn watch_service(handle: &tauri::AppHandle) -> watcher::service::WatchService {
-    use watcher::service::{LogFn, PendingEngineSink, ServiceDeps, WatchService};
+/// detected files to the transfer queue.
+fn watch_service(
+    handle: &tauri::AppHandle,
+    transfer: Option<&Arc<transfer::runtime::TransferRuntime>>,
+) -> watcher::service::WatchService {
+    use watcher::service::{ConnectionFn, LogFn, ServiceDeps, WatchService};
 
     let log_handle = handle.clone();
     let log: LogFn = Arc::new(move |level, message| shell::log(&log_handle, level, message));
     let status_handle = handle.clone();
     let config_handle = handle.clone();
+    let connection: ConnectionFn = Arc::new(move |id| {
+        let connections = config_handle.state::<commands::ConfigStore>().get("connections")?;
+        connections
+            .as_array()?
+            .iter()
+            .find(|record| record.get("id").and_then(serde_json::Value::as_str) == Some(id))
+            .cloned()
+    });
+    let (sink, already_transferred): (Box<dyn watcher::service::FileReadySink>, watcher::hub::AlreadyTransferred) = match transfer {
+        Some(runtime) => (runtime.sink(connection.clone(), log.clone()), runtime.already_transferred()),
+        None => (Box::new(UnavailableSink(log.clone())), Arc::new(|_, _| false)),
+    };
     WatchService::spawn(ServiceDeps {
-        log: log.clone(),
+        log,
         emit_status: Arc::new(move |payload| {
             let _ = status_handle.emit("watcher:status", payload);
         }),
-        connection: Arc::new(move |id| {
-            let connections = config_handle.state::<commands::ConfigStore>().get("connections")?;
-            connections
-                .as_array()?
-                .iter()
-                .find(|record| record.get("id").and_then(serde_json::Value::as_str) == Some(id))
-                .cloned()
-        }),
-        sink: Box::new(PendingEngineSink::new(log)),
+        connection,
+        sink,
+        already_transferred,
     })
 }

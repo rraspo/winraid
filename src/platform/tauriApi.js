@@ -12,13 +12,6 @@ import manifest from './preloadManifest.json'
 
 export const NOT_PORTED = 'NOT_PORTED'
 
-// Pure reads of empty state the UI needs in order to draw its first frame.
-// Everything else that is not ported fails loudly.
-const BOOT_DEFAULTS = {
-  queue_list: () => [],
-  queue_stats: () => ({ lifetimeCompleted: 0 }),
-}
-
 function isNotPorted(error) {
   return error != null && typeof error === 'object' && error.code === NOT_PORTED
 }
@@ -41,14 +34,7 @@ export function buildTauriApi({ invoke, listen, onNotPorted = () => {} }) {
     try {
       return await invoke(command, { args })
     } catch (error) {
-      if (isNotPorted(error)) {
-        const fallback = BOOT_DEFAULTS[command]
-        if (fallback) {
-          console.warn(`[tauri] ${command} is not ported; resolving the empty default`)
-          return fallback(args)
-        }
-        onNotPorted(error, command)
-      }
+      if (isNotPorted(error)) onNotPorted(error, command)
       throw error
     }
   }

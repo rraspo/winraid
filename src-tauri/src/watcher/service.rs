@@ -56,18 +56,21 @@ pub trait FileReadySink: Send {
     fn file_ready(&mut self, file: FileReady);
 }
 
-/// Stands in for the transfer queue until the Rust transfer engine takes
-/// detected files: it only logs them.
+/// Logs detected files instead of queueing them: what the service's own
+/// tests use in place of the transfer engine's sink.
+#[cfg(test)]
 pub struct PendingEngineSink {
     log: LogFn,
 }
 
+#[cfg(test)]
 impl PendingEngineSink {
     pub fn new(log: LogFn) -> PendingEngineSink {
         PendingEngineSink { log }
     }
 }
 
+#[cfg(test)]
 impl FileReadySink for PendingEngineSink {
     fn file_ready(&mut self, file: FileReady) {
         (self.log)(LogLevel::Info, &format!("Queued (pending engine): {}", file.rel_path));
@@ -80,6 +83,8 @@ pub struct ServiceDeps {
     pub emit_status: StatusFn,
     pub connection: ConnectionFn,
     pub sink: Box<dyn FileReadySink>,
+    /// Whether the transfer queue already knows a file of the initial scan.
+    pub already_transferred: AlreadyTransferred,
 }
 
 /// The remote relative path for a detected file, as `main.js` computes it.
@@ -180,12 +185,10 @@ pub struct WatchService {
 }
 
 impl WatchService {
-    /// Starts the watcher thread. Initial-scan files are never reported as
-    /// already transferred until the transfer engine supplies that answer.
+    /// Starts the watcher thread. A file of the initial scan that the
+    /// queue already knows (`already_transferred`) is not reported again.
     pub fn spawn(deps: ServiceDeps) -> WatchService {
-        // The transfer engine provides the real check (the queue's
-        // shouldSkipOnRescan); until it exists nothing counts as transferred.
-        let already_transferred: AlreadyTransferred = Arc::new(|_connection_id: &str, _path: &Path| false);
+        let already_transferred = deps.already_transferred.clone();
         let (commands, inbox) = mpsc::channel();
         let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
         let hub = Hub::new(HubDeps {
@@ -429,6 +432,7 @@ mod tests {
             emit_status: Arc::new(move |payload| pushed.lock().unwrap().push(payload)),
             connection: Arc::new(move |_id| connection.clone()),
             sink: Box::new(CollectingSink(files.clone())),
+            already_transferred: Arc::new(|_, _| false),
         });
         (reporter, lines, files, statuses)
     }
@@ -553,6 +557,7 @@ mod tests {
             emit_status: Arc::new(|_| {}),
             connection: Arc::new(move |_| Some(connection.clone())),
             sink: Box::new(PendingEngineSink::new(log)),
+            already_transferred: Arc::new(|_, _| false),
         });
 
         service.start("c1", &watched).unwrap();

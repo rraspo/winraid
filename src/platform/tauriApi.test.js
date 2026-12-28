@@ -112,23 +112,14 @@ describe('not-ported errors', () => {
     expect(onNotPorted).not.toHaveBeenCalled()
   })
 
-  it('resolves only the boot reads to empty defaults', async () => {
-    const invoke = vi.fn().mockImplementation((command) => Promise.reject(notPorted(command)))
-    const { api, onNotPorted } = makeApi({ invoke })
-    vi.spyOn(console, 'warn').mockImplementation(() => {})
-    await expect(api.queue.stats()).resolves.toEqual({ lifetimeCompleted: 0 })
-    await expect(api.queue.list()).resolves.toEqual([])
-    expect(onNotPorted).not.toHaveBeenCalled()
-    await expect(api.queue.pause()).rejects.toMatchObject({ code: NOT_PORTED })
-    expect(onNotPorted).toHaveBeenCalledTimes(1)
-  })
-
-  it('no longer defaults the reads the backend now serves', async () => {
+  it('never resolves a not-ported read to an empty default', async () => {
     const invoke = vi.fn().mockImplementation((command) => Promise.reject(notPorted(command)))
     const { api, onNotPorted } = makeApi({ invoke })
     await expect(api.clipboard.get()).rejects.toMatchObject({ code: NOT_PORTED })
     await expect(api.downloads.list()).rejects.toMatchObject({ code: NOT_PORTED })
-    expect(onNotPorted).toHaveBeenCalledTimes(2)
+    await expect(api.queue.list()).rejects.toMatchObject({ code: NOT_PORTED })
+    await expect(api.queue.stats()).rejects.toMatchObject({ code: NOT_PORTED })
+    expect(onNotPorted).toHaveBeenCalledTimes(4)
   })
 })
 
