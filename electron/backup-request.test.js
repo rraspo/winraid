@@ -1,9 +1,10 @@
 // @vitest-environment node
 import { describe, it, expect } from 'vitest'
-import { join } from 'path'
+import { join, resolve } from 'path'
 import { checkBackupRequest } from './backup-request.js'
 
-const home = join('/home', 'someone')
+// Absolute on every platform (a drive letter on Windows), like os.homedir().
+const home = resolve('/home', 'someone')
 const request = (overrides = {}) => ({
   sources: ['/mnt/user/media/Photos'],
   localDest: join(home, 'Backups', 'nas'),

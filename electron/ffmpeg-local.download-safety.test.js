@@ -24,8 +24,9 @@ const [CANDIDATE] = FFMPEG_WIN64_CANDIDATES
 let dataDir
 
 beforeEach(() => {
-  // A folder name PowerShell would treat as code if it were interpolated.
-  dataDir = mkdtempSync(join(tmpdir(), 'wr-$(boom)-"q"-'))
+  // A folder name PowerShell would treat as code if it were interpolated
+  // (a double quote is not allowed in a Windows folder name; a single quote is).
+  dataDir = mkdtempSync(join(tmpdir(), "wr-$(boom)-'q'-"))
   spawnMock.mockReset()
 })
 
