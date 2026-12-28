@@ -1,7 +1,8 @@
 mod browse;
-mod commands;
+pub mod commands;
 pub mod config;
 pub mod desktop;
+pub mod media;
 pub mod remote;
 pub mod shell;
 pub mod watcher;
