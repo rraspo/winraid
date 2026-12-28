@@ -1,0 +1,64 @@
+.strip {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  min-width: 0;
+}
+
+.label {
+  flex-shrink: 0;
+  font-size: var(--font-size-xs);
+  color: var(--text2);
+}
+
+.strip > :nth-child(2) {
+  flex: 1;
+  min-width: 48px;
+}
+
+.indeterminate {
+  height: 4px;
+  border-radius: 2px;
+  background-color: var(--hover);
+  overflow: hidden;
+  position: relative;
+}
+
+.indeterminateFill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 35%;
+  border-radius: 2px;
+  background-color: var(--accent);
+  animation: slide 1.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .indeterminateFill {
+    animation: none;
+    width: 100%;
+    opacity: 0.5;
+  }
+}
+
+.cancel {
+  flex-shrink: 0;
+  height: 28px;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-sm);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-medium);
+  color: var(--text);
+  background: var(--bg-card);
+  transition: background var(--transition);
+}
+
+.cancel:hover {
+  background: var(--bg-hover);
+}
+
+@keyframes slide {
+  0%   { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}

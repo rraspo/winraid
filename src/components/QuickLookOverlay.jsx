@@ -5,6 +5,7 @@ import 'react-image-crop/dist/ReactCrop.css'
 import Tooltip from './ui/Tooltip'
 import ProgressRing from './ui/ProgressRing'
 import PdfPreview from './PdfPreview'
+import EditProgress from './EditProgress'
 import styles from './QuickLookOverlay.module.css'
 import modalStyles from './modals/modals.module.css'
 import { formatSize, formatDate } from '../utils/format'
@@ -656,6 +657,9 @@ export default function QuickLookOverlay({
   const [rotateFile,   setRotateFile]   = useState(null)
   const [rotateDirection, setRotateDirection] = useState('right')  // 'left' | 'right' | '180'
   const [rotateSaving, setRotateSaving] = useState(false)
+  // The file whose server-side edit is running, and its latest progress report.
+  const [editingPath,  setEditingPath]  = useState(null)
+  const [editProgress, setEditProgress] = useState(null)
   const [snapMsg, setSnapMsg] = useState(null)
   const snapMsgTimerRef = useRef(null)
   const cropImgRef     = useRef(null)
@@ -972,6 +976,37 @@ export default function QuickLookOverlay({
 
   const trimPct = (t) => (trimDur ? (t / trimDur) * 100 : 0)
 
+  // Runs one server-side edit call while listening for its progress. A canceled
+  // edit comes back as { ok: false, canceled: true } and is reported with a
+  // notice, never as an error; the caller gets `null` for it.
+  async function runServerEdit(path, call) {
+    setEditProgress(null)
+    setEditingPath(path)
+    try {
+      const res = await call()
+      if (res?.canceled) {
+        toast.show({ msg: 'Edit canceled', type: 'info' })
+        return null
+      }
+      return res
+    } finally {
+      setEditingPath(null)
+      setEditProgress(null)
+    }
+  }
+
+  function cancelRunningEdit() {
+    if (editingPath) window.winraid?.remote.cancelEdit(connectionId, editingPath)
+  }
+
+  useEffect(() => {
+    if (!editingPath) return undefined
+    const off = window.winraid?.remote.onEditProgress?.((payload) => {
+      if (payload?.connectionId === connectionId && payload?.path === editingPath) setEditProgress(payload)
+    })
+    return () => off?.()
+  }, [editingPath, connectionId])
+
   async function handleTrimSave(overwrite) {
     if (!trimFile || trimOut <= trimIn) return
     setTrimSaving(true)
@@ -987,10 +1022,11 @@ export default function QuickLookOverlay({
         dest = nextAvailableCopyPath(trimFile.path, names, '_trimmed')
       }
 
-      const res = await window.winraid?.remote.trimVideo(connectionId, {
+      const res = await runServerEdit(trimFile.path, () => window.winraid?.remote.trimVideo(connectionId, {
         path: trimFile.path, outPath: dest, start: trimIn, end: trimOut,
-      })
-      if (!res?.ok) throw new Error(res?.error ?? 'Trim failed')
+      }))
+      if (!res) { setTrimSaving(false); return }
+      if (!res.ok) throw new Error(res?.error ?? 'Trim failed')
 
       await window.winraid?.cache.invalidateFile(connectionId, dest)
       const slash   = dest.lastIndexOf('/')
@@ -1062,10 +1098,11 @@ export default function QuickLookOverlay({
       }
 
       const degrees = ROTATE_DEGREES[rotateDirection]
-      const res = await window.winraid?.remote.rotateVideo(connectionId, {
+      const res = await runServerEdit(rotateFile.path, () => window.winraid?.remote.rotateVideo(connectionId, {
         path: rotateFile.path, outPath: dest, degrees,
-      })
-      if (!res?.ok) throw new Error(res?.error ?? 'Rotate failed')
+      }))
+      if (!res) { setRotateSaving(false); return }
+      if (!res.ok) throw new Error(res?.error ?? 'Rotate failed')
 
       await window.winraid?.cache.invalidateFile(connectionId, dest)
       const slash   = dest.lastIndexOf('/')
@@ -1138,10 +1175,11 @@ export default function QuickLookOverlay({
         dest = nextAvailableCopyPath(videoCropFile.path, names)
       }
 
-      const res = await window.winraid?.remote.cropVideo(connectionId, {
+      const res = await runServerEdit(videoCropFile.path, () => window.winraid?.remote.cropVideo(connectionId, {
         path: videoCropFile.path, outPath: dest, rect,
-      })
-      if (!res?.ok) throw new Error(res?.error ?? 'Crop failed')
+      }))
+      if (!res) { setVideoCropSaving(false); return }
+      if (!res.ok) throw new Error(res?.error ?? 'Crop failed')
 
       await window.winraid?.cache.invalidateFile(connectionId, dest)
       const slash   = dest.lastIndexOf('/')
@@ -1631,6 +1669,11 @@ export default function QuickLookOverlay({
         </div>
         <span className={styles.trimTime}>Out <b data-testid="trim-out">{fmtTrimClock(trimOut)}</b></span>
       </div>
+      {trimSaving && (
+        <div className={styles.editProgressRow}>
+          <EditProgress progress={editProgress} onCancel={cancelRunningEdit} />
+        </div>
+      )}
       <div className={styles.trimCardFooter}>
         <span className={styles.trimSummary}>
           {/* An .ogg may hold Vorbis, the one audio codec the cut re-encodes. */}
@@ -1867,6 +1910,7 @@ export default function QuickLookOverlay({
         )}
         {videoCropping && (
           <div className={styles.cropToolbar}>
+            {videoCropSaving && <EditProgress progress={editProgress} onCancel={cancelRunningEdit} />}
             {renderCropAspectButtons(videoCropSaving)}
             <button className={styles.cropCancelBtn} onClick={exitVideoCropMode} disabled={videoCropSaving}>
               Cancel
@@ -2097,6 +2141,12 @@ export default function QuickLookOverlay({
                 <span>180°</span>
               </button>
             </div>
+
+            {rotateSaving && (
+              <div className={styles.rotateProgressRow}>
+                <EditProgress progress={editProgress} onCancel={cancelRunningEdit} />
+              </div>
+            )}
 
             <div className={modalStyles.modalActions}>
               <button className={modalStyles.modalCancel} onClick={exitRotateMode} disabled={rotateSaving}>

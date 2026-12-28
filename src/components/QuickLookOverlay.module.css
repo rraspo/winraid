@@ -1057,3 +1057,11 @@
   85%  { opacity: 1; }
   100% { opacity: 0; }
 }
+
+.editProgressRow {
+  margin-top: var(--space-3);
+}
+
+.rotateProgressRow {
+  padding: 0 24px 16px;
+}
