@@ -234,3 +234,23 @@ pub async fn remote_verify_delete(args: Vec<Value>, app: AppHandle) -> Result<Va
         Err(error) => failure(error.to_string()),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::remote_base;
+    use serde_json::json;
+
+    #[test]
+    fn the_base_is_the_connection_root_without_trailing_slashes() {
+        let record = json!({ "sftp": { "remotePath": "/mnt/user/media//" } });
+        assert_eq!(remote_base(Some(&record)), "/mnt/user/media");
+    }
+
+    #[test]
+    fn a_connection_rooted_at_slash_or_without_a_root_has_an_empty_base() {
+        assert_eq!(remote_base(Some(&json!({ "sftp": { "remotePath": "/" } }))), "");
+        assert_eq!(remote_base(Some(&json!({ "sftp": {} }))), "");
+        assert_eq!(remote_base(Some(&json!({ "sftp": { "remotePath": 5 } }))), "");
+        assert_eq!(remote_base(None), "");
+    }
+}
