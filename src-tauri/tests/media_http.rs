@@ -242,6 +242,42 @@ fn every_known_extension_has_its_content_type() {
 }
 
 #[test]
+fn the_extended_image_video_audio_and_text_extensions_have_their_content_type() {
+    let table = [
+        ("avif", "image/avif"),
+        ("heic", "image/heic"),
+        ("heif", "image/heif"),
+        ("ico", "image/x-icon"),
+        ("tif", "image/tiff"),
+        ("tiff", "image/tiff"),
+        ("avi", "video/x-msvideo"),
+        ("wmv", "video/x-ms-wmv"),
+        ("flv", "video/x-flv"),
+        ("mpg", "video/mpeg"),
+        ("mpeg", "video/mpeg"),
+        ("ogv", "video/ogg"),
+        ("3gp", "video/3gpp"),
+        ("oga", "audio/ogg"),
+        ("weba", "audio/webm"),
+        ("wma", "audio/x-ms-wma"),
+        ("aif", "audio/aiff"),
+        ("aiff", "audio/aiff"),
+        ("mka", "audio/x-matroska"),
+        ("md", "text/plain; charset=utf-8"),
+        ("log", "text/plain; charset=utf-8"),
+        ("csv", "text/csv; charset=utf-8"),
+        ("yml", "text/plain; charset=utf-8"),
+        ("yaml", "text/plain; charset=utf-8"),
+        ("ini", "text/plain; charset=utf-8"),
+        ("conf", "text/plain; charset=utf-8"),
+        ("toml", "text/plain; charset=utf-8"),
+    ];
+    for (extension, expected) in table {
+        assert_eq!(mime_for_path(&format!("/media/file.{extension}")), expected, "{extension}");
+    }
+}
+
+#[test]
 fn the_extension_is_case_insensitive() {
     assert_eq!(mime_for_path("/media/CLIP.MP4"), "video/mp4");
     assert_eq!(mime_for_path("/media/Photo.JpG"), "image/jpeg");
