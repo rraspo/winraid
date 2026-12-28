@@ -1,3 +1,4 @@
+pub mod backup;
 mod browse;
 pub mod commands;
 pub mod config;
@@ -6,6 +7,7 @@ pub mod media;
 mod media_runtime;
 pub mod remote;
 pub mod shell;
+pub mod size;
 pub mod watcher;
 
 use std::sync::Arc;
@@ -85,6 +87,13 @@ pub fn run() {
         media_runtime::trim_download_ffmpeg,
         media_runtime::trim_cancel_ffmpeg_download,
         media_runtime::trim_locate_ffmpeg,
+        size::commands::remote_size_scan,
+        size::commands::remote_size_cancel,
+        size::commands::remote_size_scan_subtree,
+        size::commands::size_load_cache,
+        size::commands::size_save_cache,
+        backup::commands::backup_run,
+        backup::commands::backup_cancel,
     ];
 
     let app = tauri::Builder::default()
