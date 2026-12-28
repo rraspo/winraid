@@ -1,6 +1,7 @@
 import { stat } from 'fs/promises'
 import { posix } from 'path'
 import { createHash } from 'crypto'
+import { EventEmitter } from 'events'
 import { log } from '../logger.js'
 import { setSftpTimestamps } from '../sftp-helpers.js'
 import { createSshConnection } from '../ssh-connection.js'
@@ -59,7 +60,10 @@ async function transfer(cfg, pool, key, job, onProgress, opts = {}) {
 
   try {
     if (signal?.aborted) onAbort()
-    const result = await Promise.race([aborted, uploadJob(cfg, job, onProgress, opts, lease.session)])
+    // lease.lost: the connection closed under the job. A pending SFTP request
+    // is not always failed by ssh2 when that happens, so without this race
+    // the job could wait for a reply forever.
+    const result = await Promise.race([aborted, lease.lost, uploadJob(cfg, job, onProgress, opts, lease.session)])
     lease.release()
     return result
   } catch (err) {
@@ -159,6 +163,16 @@ async function connect(cfg) {
   return new Promise((resolve, reject) => {
     conn.sftp((err, sftp) => {
       if (err) { conn.end(); return reject(err) }
+      // The SFTP channel can end while its SSH connection stays up (the
+      // server's sftp subsystem exiting). Ending the connection with it lets
+      // the pool treat both the same: the job on it is requeued and the
+      // connection is not reused. ssh2's channel is an EventEmitter; a plain
+      // channel object has no lifecycle of its own to follow.
+      if (sftp instanceof EventEmitter) {
+        const endConnection = () => conn.end()
+        sftp.once('end', endConnection)
+        sftp.once('close', endConnection)
+      }
       resolve({ client: conn, session: sftp })
     })
   })

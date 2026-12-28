@@ -13,6 +13,9 @@
 //  - a connection is never handed out again once it errored, the server
 //    closed it, its lease discarded it (an aborted SFTP write leaves the
 //    channel in an unknown state) or the connection settings changed;
+//  - a connection that closes or errors while leased rejects the lease's
+//    `lost` promise with "Connection lost": a request pending on it may never
+//    get a reply, and the job must not wait for one;
 //  - closeIdle() ends connections unused for idleMs, measured with Date.now()
 //    so the caller's clock (and a test's fake one) decides when that is;
 //  - closeAll() ends idle connections at once and busy ones as their lease
@@ -45,13 +48,17 @@ export function createConnectionPool({ idleMs = IDLE_CLOSE_MS } = {}) {
     const entry = {
       client: opened.client, session: opened.session, signature,
       busy: false, lastUsed: Date.now(), generation: openedIn,
+      onLost: new Set(),   // the active lease's reject, while one is out
     }
     // A link the server closed, or that failed, is forgotten at once, so an
     // idle connection that died is replaced by the next acquire instead of
     // failing the job handed it.
-    const forget = () => { if (entries.get(key) === entry) entries.delete(key) }
-    entry.client.on('close', forget)
-    entry.client.on('error', forget)
+    const forget = (cause) => {
+      if (entries.get(key) === entry) entries.delete(key)
+      for (const lose of [...entry.onLost]) lose(cause)
+    }
+    entry.client.on('close', () => forget())
+    entry.client.on('error', (err) => forget(err))
     entries.set(key, entry)
     return entry
   }
@@ -59,13 +66,15 @@ export function createConnectionPool({ idleMs = IDLE_CLOSE_MS } = {}) {
   /**
    * Hands out the connection for `key`, opening it with `open` when there is
    * none (or the settings changed). Exactly one of release() or discard()
-   * ends the lease; later calls are ignored.
+   * ends the lease; later calls are ignored. `lost` rejects with a
+   * "Connection lost" error if the connection closes or errors before then;
+   * race the work done on the lease against it.
    *
    * @param {string}   key        the configured connection's id
    * @param {string}   signature  changes when the connection's settings change
    * @param {() => Promise<{ client: object, session: object }>} open
    *   client: ssh2-like (end(), on('close'|'error')); session: what the lease exposes
-   * @returns {Promise<{ session: object, release(): void, discard(): void }>}
+   * @returns {Promise<{ session: object, lost: Promise<never>, release(): void, discard(): void }>}
    */
   async function acquire(key, signature, open) {
     const previous = locks.get(key) ?? Promise.resolve()
@@ -88,10 +97,23 @@ export function createConnectionPool({ idleMs = IDLE_CLOSE_MS } = {}) {
     }
     entry.busy = true
 
+    let lose
+    const lost = new Promise((_resolve, reject) => {
+      lose = (cause) => reject(Object.assign(
+        new Error(cause?.message ? `Connection lost: ${cause.message}` : 'Connection lost'),
+        { cause },
+      ))
+    })
+    lost.catch(() => {})
+    entry.onLost.add(lose)
+    // Closed between the handshake and now: the lease is lost already.
+    if (entries.get(key) !== entry) lose()
+
     let ended = false
     const settle = (keep) => {
       if (ended) return
       ended = true
+      entry.onLost.delete(lose)
       entry.busy = false
       entry.lastUsed = Date.now()
       if (!keep || entry.generation < generation || entries.get(key) !== entry) end(key, entry)
@@ -99,6 +121,7 @@ export function createConnectionPool({ idleMs = IDLE_CLOSE_MS } = {}) {
     }
     return {
       session: entry.session,
+      lost,
       release: () => settle(true),
       discard: () => settle(false),
     }

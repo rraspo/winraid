@@ -166,6 +166,63 @@ describe('connection pool', () => {
     expect((await second).session).toBe('ok')
   })
 
+  describe('a connection lost while leased', () => {
+    it('rejects the lease\'s lost promise with "Connection lost" when the client closes', async () => {
+      const pool = createConnectionPool()
+      const { open, clients } = opener()
+      const lease = await pool.acquire('conn-1', 'sig', open)
+
+      clients[0].emit('close')
+
+      await expect(lease.lost).rejects.toThrow(/^Connection lost$/)
+      expect(pool.size()).toBe(0)
+    })
+
+    it('names the cause when the client errors', async () => {
+      const pool = createConnectionPool()
+      const { open, clients } = opener()
+      const lease = await pool.acquire('conn-1', 'sig', open)
+      const cause = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })
+
+      clients[0].emit('error', cause)
+
+      await expect(lease.lost).rejects.toMatchObject({ message: 'Connection lost: read ECONNRESET', cause })
+    })
+
+    it('does not reject a lease that already ended, nor the next lease, for a close of the old link', async () => {
+      const pool = createConnectionPool()
+      const { open, clients } = opener()
+      const first = await pool.acquire('conn-1', 'sig', open)
+      first.discard()
+      const second = await pool.acquire('conn-1', 'sig', open)
+
+      clients[0].emit('close')
+
+      const outcome = await Promise.race([second.lost.then(() => 'resolved', () => 'rejected'), Promise.resolve('pending')])
+      expect(outcome).toBe('pending')
+      const firstOutcome = await Promise.race([first.lost.then(() => 'resolved', () => 'rejected'), Promise.resolve('pending')])
+      expect(firstOutcome).toBe('pending')
+    })
+
+    it('rejects at once when the connection closed between the handshake and the hand-out', async () => {
+      const pool = createConnectionPool()
+      const client = fakeClient()
+      // Close right after the pool starts watching the client, before
+      // acquire() has handed the lease out.
+      const watch = client.on.bind(client)
+      client.on = (name, listener) => {
+        watch(name, listener)
+        if (name === 'error') queueMicrotask(() => client.emit('close'))
+        return client
+      }
+      const open = async () => ({ client, session: 's' })
+
+      const lease = await pool.acquire('conn-1', 'sig', open)
+
+      await expect(lease.lost).rejects.toThrow('Connection lost')
+    })
+  })
+
   describe('closing idle connections', () => {
     it('ends a connection idle for the idle period, not before', async () => {
       const pool = createConnectionPool()

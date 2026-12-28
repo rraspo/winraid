@@ -15,6 +15,8 @@ const state = vi.hoisted(() => ({
   fastPut:   null, // vi.fn per test, records upload attempts
   ended:     0,    // how many SSH connections were closed
   connects:  0,    // how many SSH connections were opened
+  client:    null, // the last SSH client opened
+  channel:   null, // the last SFTP channel opened
 }))
 
 // The SSH layer pins host keys, and the pin store reads the app
@@ -28,9 +30,11 @@ vi.mock('electron', () => ({
 vi.mock('ssh2', async () => {
   const { EventEmitter } = await import('events')
   class Client extends EventEmitter {
-    connect() { state.connects++; setImmediate(() => this.emit('ready')) }
+    connect() { state.connects++; state.client = this; setImmediate(() => this.emit('ready')) }
     sftp(callback) {
-      callback(null, {
+      // Shaped like ssh2's SFTP: an EventEmitter that emits 'end'/'close'
+      // when the channel goes away.
+      state.channel = Object.assign(new EventEmitter(), {
         stat: (remotePath, statCallback) => {
           state.statCalls.push(remotePath)
           try {
@@ -49,6 +53,7 @@ vi.mock('ssh2', async () => {
         },
         fastPut: (...args) => state.fastPut(...args),
       })
+      callback(null, state.channel)
     }
     end() { state.ended++ }
   }
@@ -264,5 +269,63 @@ describe('SFTP transfer — the pooled connection', () => {
     await createSftpBackend(CFG, { pool, key: 'conn-2' }).transfer(job('b.mkv'), vi.fn())
 
     expect(state.connects).toBe(2)
+  })
+})
+
+describe('SFTP transfer — the connection closing under a pending request', () => {
+  const job = (name) => ({ srcPath: `C:\\watch\\${name}`, filename: name, relPath: name, remoteDest: null })
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    state.statCalls = []
+    state.statImpl  = () => { throw notFoundError() }
+    state.mkdirImpl = () => {}
+    state.connects  = 0
+    state.ended     = 0
+  })
+
+  it('rejects with "Connection lost" when the SSH connection closes and the reply never comes', async () => {
+    const backend = createSftpBackend(CFG, freshPool())
+    let uploadStarted
+    const started = new Promise((resolve) => { uploadStarted = resolve })
+    state.fastPut = vi.fn()
+      .mockImplementationOnce(() => uploadStarted())   // never calls back
+      .mockImplementation((localPath, remotePath, opts, done) => done(null))
+
+    const pending = backend.transfer(job('a.mkv'), vi.fn())
+    await started
+    state.client.emit('close')
+
+    await expect(pending).rejects.toThrow('Connection lost')
+    await backend.transfer(job('b.mkv'), vi.fn())
+    expect(state.connects).toBe(2)
+  })
+
+  it('rejects with "Connection lost", carrying the cause, when the SSH connection errors mid-request', async () => {
+    const backend = createSftpBackend(CFG, freshPool())
+    let uploadStarted
+    const started = new Promise((resolve) => { uploadStarted = resolve })
+    state.fastPut = vi.fn(() => uploadStarted())   // never calls back
+
+    const pending = backend.transfer(job('a.mkv'), vi.fn())
+    await started
+    state.client.emit('error', Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }))
+
+    await expect(pending).rejects.toThrow('Connection lost: read ECONNRESET')
+  })
+
+  it('ends the SSH connection when the SFTP channel ends on its own, so the job on it is released', async () => {
+    const backend = createSftpBackend(CFG, freshPool())
+    let uploadStarted
+    const started = new Promise((resolve) => { uploadStarted = resolve })
+    state.fastPut = vi.fn().mockImplementationOnce(() => uploadStarted())
+    const pending = backend.transfer(job('a.mkv'), vi.fn())
+    await started
+
+    state.channel.emit('end')
+    expect(state.ended).toBeGreaterThan(0)
+    // ssh2 reports the ended client with 'close'
+    state.client.emit('close')
+    await expect(pending).rejects.toThrow('Connection lost')
   })
 })
