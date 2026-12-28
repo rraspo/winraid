@@ -26,6 +26,17 @@
 /// | txt | text/plain; charset=utf-8 |
 /// | json | application/json |
 /// | xml | application/xml |
+/// | avif, heic, heif | image/avif, image/heic, image/heif |
+/// | ico | image/x-icon |
+/// | tif, tiff | image/tiff |
+/// | avi, wmv, flv | video/x-msvideo, video/x-ms-wmv, video/x-flv |
+/// | mpg, mpeg | video/mpeg |
+/// | ogv, 3gp | video/ogg, video/3gpp |
+/// | oga, weba, wma | audio/ogg, audio/webm, audio/x-ms-wma |
+/// | aif, aiff | audio/aiff |
+/// | mka | audio/x-matroska |
+/// | md, log, yml, yaml, ini, conf, toml | text/plain; charset=utf-8 |
+/// | csv | text/csv; charset=utf-8 |
 ///
 /// Anything else, and a path without a dot, is `application/octet-stream`.
 /// The extension is what follows the last `.` of the whole path, so a dot in
@@ -55,6 +66,24 @@ pub fn mime_for_path(path: &str) -> &'static str {
         "txt" => "text/plain; charset=utf-8",
         "json" => "application/json",
         "xml" => "application/xml",
+        "avif" => "image/avif",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "ico" => "image/x-icon",
+        "tif" | "tiff" => "image/tiff",
+        "avi" => "video/x-msvideo",
+        "wmv" => "video/x-ms-wmv",
+        "flv" => "video/x-flv",
+        "mpg" | "mpeg" => "video/mpeg",
+        "ogv" => "video/ogg",
+        "3gp" => "video/3gpp",
+        "oga" => "audio/ogg",
+        "weba" => "audio/webm",
+        "wma" => "audio/x-ms-wma",
+        "aif" | "aiff" => "audio/aiff",
+        "mka" => "audio/x-matroska",
+        "md" | "log" | "yml" | "yaml" | "ini" | "conf" | "toml" => "text/plain; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
         _ => "application/octet-stream",
     }
 }
