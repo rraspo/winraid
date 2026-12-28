@@ -6,6 +6,13 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, State, WebviewWindow};
 
 use crate::config::{Config, ConfigError, ElectronPaths, OsCrypt};
+use crate::desktop::activity::{reveal_target, tail_count};
+use crate::desktop::clock::{Clock, SystemClock};
+use crate::desktop::logger::{tail_file, LogLevel, TailLine};
+use crate::desktop::renderer_log::format_renderer_log;
+use crate::desktop::system::{fetchable_url, normalize_system_accent};
+use crate::desktop::tray::{tray_command_effects, TrayCommand};
+use crate::shell::{self, ActivityState, LogState, OkReply};
 
 /// Command names with a real implementation. Anything else the renderer
 /// invokes is answered with `not_ported`.
@@ -17,6 +24,22 @@ pub const PORTED: &[&str] = &[
     "window_is_maximized",
     "config_get",
     "config_set",
+    "log_get_path",
+    "log_tail",
+    "log_reveal",
+    "log_clear",
+    "log_write",
+    "activity_tail",
+    "activity_clear",
+    "activity_reveal",
+    "whatsnew_open",
+    "whatsnew_close",
+    "tray_open_flyout",
+    "tray_show_main",
+    "tray_quit",
+    "tray_open_connection",
+    "system_accent_color",
+    "url_fetch",
 ];
 
 #[derive(Debug, Serialize)]
@@ -106,6 +129,29 @@ impl ConfigStore {
         ConfigStore { state: Mutex::new(Err(reason)) }
     }
 
+    /// How the open went: the number of saved passwords that could not be
+    /// read, or why `config.json` could not be loaded at all.
+    pub fn load_status(&self) -> Result<usize, String> {
+        self.with(|config| Ok(config.secret_issues().len())).map_err(|error| error.message)
+    }
+
+    /// The value at a dotted key, for the backend's own keys; `None` when
+    /// absent or when the config could not be loaded.
+    pub fn get(&self, key: &str) -> Option<Value> {
+        self.with(|config| Ok(config.get(key))).ok().flatten()
+    }
+
+    /// Saves a key the backend owns (outside the renderer allowlist).
+    pub fn set_backend(&self, key: &str, value: Value) -> Result<(), String> {
+        self.with(|config| {
+            config
+                .set(key, value)
+                .map(|_| ())
+                .map_err(|error| CommandError { code: "CONFIG_WRITE_FAILED", message: error.to_string() })
+        })
+        .map_err(|error| error.message)
+    }
+
     fn with<T>(&self, action: impl FnOnce(&mut Config) -> Result<T, CommandError>) -> Result<T, CommandError> {
         let mut guard = self.state.lock().map_err(|_| CommandError {
             code: "CONFIG_UNAVAILABLE",
@@ -167,6 +213,177 @@ pub fn config_set(args: Vec<Value>, store: State<'_, ConfigStore>) -> Result<Val
     store.with(|config| config_set_reply(config, args))
 }
 
+// ---------------------------------------------------------------------------
+// Logs
+// ---------------------------------------------------------------------------
+
+/// The line count `log:tail` keeps, as `slice(-n)` with `n = 300` by
+/// default: a positive number (truncated) keeps that many, a missing
+/// argument 300, and anything else (0, null, not a number) every line.
+pub fn log_tail_count(arg: Option<&Value>) -> usize {
+    match arg {
+        None => 300,
+        Some(value) => match value.as_f64().map(f64::trunc) {
+            Some(count) if count >= 1.0 => count as usize,
+            _ => 0,
+        },
+    }
+}
+
+#[tauri::command]
+pub fn log_get_path(logs: State<'_, LogState>) -> Option<String> {
+    logs.path().map(|path| path.display().to_string())
+}
+
+#[tauri::command]
+pub fn log_tail(args: Vec<Value>, logs: State<'_, LogState>) -> Vec<TailLine> {
+    match logs.path() {
+        Some(path) => tail_file(&path, log_tail_count(args.first()), &SystemClock.now()),
+        None => Vec::new(),
+    }
+}
+
+#[tauri::command]
+pub fn log_reveal(app: AppHandle, logs: State<'_, LogState>) {
+    if let Some(path) = logs.path() {
+        if let Err(error) = tauri_plugin_opener::reveal_item_in_dir(&path) {
+            shell::log(&app, LogLevel::Warn, &format!("The log file could not be shown in Explorer: {error}"));
+        }
+    }
+}
+
+#[tauri::command]
+pub fn log_clear(logs: State<'_, LogState>) -> Result<(), CommandError> {
+    logs.clear().map_err(|message| CommandError { code: "LOG_CLEAR_FAILED", message })
+}
+
+#[tauri::command]
+pub fn log_write(app: AppHandle, args: Vec<Value>) {
+    if let Some(formatted) = args.first().and_then(format_renderer_log) {
+        shell::log(&app, formatted.level, &formatted.message);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Activity
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn activity_tail(args: Vec<Value>, activity: State<'_, ActivityState>) -> Vec<Value> {
+    let count = tail_count(args.first());
+    activity.store.lock().map(|store| store.tail(count)).unwrap_or_default()
+}
+
+#[tauri::command]
+pub fn activity_clear(activity: State<'_, ActivityState>) -> OkReply {
+    if let Ok(mut store) = activity.store.lock() {
+        store.clear();
+    }
+    OkReply { ok: true }
+}
+
+#[tauri::command]
+pub fn activity_reveal(app: AppHandle, args: Vec<Value>) -> OkReply {
+    let Some(path) = reveal_target(args.first()) else { return OkReply { ok: false } };
+    match tauri_plugin_opener::reveal_item_in_dir(path) {
+        Ok(()) => OkReply { ok: true },
+        Err(error) => {
+            shell::log(&app, LogLevel::Warn, &format!("{path} could not be shown in Explorer: {error}"));
+            OkReply { ok: false }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What's New
+// ---------------------------------------------------------------------------
+
+// Window-creating commands are async: on Windows, building a webview from a
+// synchronous command deadlocks.
+#[tauri::command]
+pub async fn whatsnew_open(app: AppHandle) -> Result<OkReply, CommandError> {
+    shell::open_whats_new(&app).map_err(|error| CommandError { code: "WINDOW_FAILED", message: error.to_string() })?;
+    Ok(OkReply { ok: true })
+}
+
+#[tauri::command]
+pub fn whatsnew_close(app: AppHandle) -> OkReply {
+    shell::close_whats_new(&app);
+    OkReply { ok: true }
+}
+
+// ---------------------------------------------------------------------------
+// Tray flyout
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn tray_open_flyout(app: AppHandle) -> OkReply {
+    if shell::flyout_ready(&app) {
+        shell::apply_effects(&app, tray_command_effects(&TrayCommand::OpenFlyout));
+    } else {
+        shell::show_flyout(&app);
+    }
+    OkReply { ok: true }
+}
+
+#[tauri::command]
+pub fn tray_show_main(app: AppHandle) -> OkReply {
+    shell::apply_effects(&app, tray_command_effects(&TrayCommand::ShowMain));
+    OkReply { ok: true }
+}
+
+#[tauri::command]
+pub fn tray_open_connection(app: AppHandle, args: Vec<Value>) -> OkReply {
+    let connection_id = args.into_iter().next().unwrap_or(Value::Null);
+    shell::apply_effects(&app, tray_command_effects(&TrayCommand::OpenConnection(connection_id)));
+    OkReply { ok: true }
+}
+
+#[tauri::command]
+pub fn tray_quit(app: AppHandle) -> OkReply {
+    shell::log(&app, LogLevel::Info, "Quit from the tray");
+    shell::apply_effects(&app, tray_command_effects(&TrayCommand::Quit));
+    OkReply { ok: true }
+}
+
+// ---------------------------------------------------------------------------
+// System and URL
+// ---------------------------------------------------------------------------
+
+/// The Windows accent colour as Electron's `getAccentColor()` reports it:
+/// DWM's colorization colour as `RRGGBBAA`.
+#[cfg(windows)]
+fn windows_accent_color() -> Option<String> {
+    let (mut color, mut opaque) = (0u32, windows::core::BOOL::default());
+    // SAFETY: both out-pointers refer to live locals.
+    unsafe { windows::Win32::Graphics::Dwm::DwmGetColorizationColor(&mut color, &mut opaque) }.ok()?;
+    Some(format!("{:06x}{:02x}", color & 0x00FF_FFFF, color >> 24))
+}
+
+#[cfg(not(windows))]
+fn windows_accent_color() -> Option<String> {
+    None
+}
+
+#[tauri::command]
+pub fn system_accent_color() -> Option<String> {
+    normalize_system_accent(windows_accent_color().as_deref())
+}
+
+/// `url:fetch`: the scheme guard answers like the Electron handler; fetching
+/// an allowed URL is not ported yet (nothing in the renderer calls it).
+pub fn url_fetch_reply(args: &[Value]) -> Result<Value, CommandError> {
+    match fetchable_url(args.first()) {
+        Ok(_) => Err(not_ported("url_fetch")),
+        Err(error) => Ok(json!({ "ok": false, "error": error })),
+    }
+}
+
+#[tauri::command]
+pub fn url_fetch(args: Vec<Value>) -> Result<Value, CommandError> {
+    url_fetch_reply(&args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,6 +414,76 @@ mod tests {
         let value = serde_json::to_value(not_ported("queue_pause")).unwrap();
         assert_eq!(value["code"], "NOT_PORTED");
         assert_eq!(value["message"], "Not available in this build yet: queue_pause");
+    }
+
+    #[test]
+    fn the_backend_reads_and_writes_keys_outside_the_renderer_allowlist() {
+        let (_dir, path, store) = store_with(ONE_CONNECTION);
+        assert_eq!(store.get("whatsNewSeenVersion"), None);
+        store.set_backend("whatsNewSeenVersion", json!("3.2.0")).expect("backend write");
+        assert_eq!(store.get("whatsNewSeenVersion"), Some(json!("3.2.0")));
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["whatsNewSeenVersion"], json!("3.2.0"));
+        assert_eq!(saved["connections"][0]["id"], json!("c1"), "other keys are kept");
+    }
+
+    #[test]
+    fn an_unreadable_config_refuses_backend_reads_and_writes_and_reports_why() {
+        let (_dir, path, store) = store_with("{ not json");
+        assert_eq!(store.get("whatsNewSeenVersion"), None);
+        assert!(store.set_backend("whatsNewSeenVersion", json!("3.2.0")).is_err());
+        assert!(store.load_status().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn a_loaded_config_reports_how_many_saved_passwords_could_not_be_read() {
+        let (_dir, _path, store) = store_with(ONE_CONNECTION);
+        assert_eq!(store.load_status().unwrap(), 0);
+    }
+
+    #[test]
+    fn the_log_tail_count_follows_the_electron_default_of_300() {
+        assert_eq!(log_tail_count(None), 300);
+        assert_eq!(log_tail_count(Some(&json!(20))), 20);
+        assert_eq!(log_tail_count(Some(&json!(7.9))), 7);
+        assert_eq!(log_tail_count(Some(&json!(0))), 0, "slice(-0) keeps every line");
+        assert_eq!(log_tail_count(Some(&json!(null))), 0, "slice(-null) keeps every line");
+        assert_eq!(log_tail_count(Some(&json!("abc"))), 0, "slice(NaN) keeps every line");
+    }
+
+    #[test]
+    fn every_desktop_command_is_ported() {
+        for command in [
+            "log_get_path",
+            "log_tail",
+            "log_reveal",
+            "log_clear",
+            "log_write",
+            "activity_tail",
+            "activity_clear",
+            "activity_reveal",
+            "whatsnew_open",
+            "whatsnew_close",
+            "tray_open_flyout",
+            "tray_show_main",
+            "tray_quit",
+            "tray_open_connection",
+            "system_accent_color",
+            "url_fetch",
+        ] {
+            assert!(PORTED.contains(&command), "{command}");
+        }
+    }
+
+    #[test]
+    fn url_fetch_refuses_a_non_http_url_with_the_electron_reply() {
+        assert_eq!(
+            url_fetch_reply(&[json!("file:///C:/Windows/win.ini")]).unwrap(),
+            json!({ "ok": false, "error": "Only http(s) URLs are supported" })
+        );
+        assert_eq!(url_fetch_reply(&[]).unwrap(), json!({ "ok": false, "error": "Only http(s) URLs are supported" }));
+        assert_eq!(url_fetch_reply(&[json!("https://example.com/a.jpg")]).unwrap_err().code, "NOT_PORTED");
     }
 
     #[test]

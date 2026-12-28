@@ -18,10 +18,8 @@ const BOOT_DEFAULTS = {
   watcher_list: () => ({}),
   queue_list: () => [],
   queue_stats: () => ({ lifetimeCompleted: 0 }),
-  activity_tail: () => [],
   downloads_list: () => [],
   clipboard_get: () => null,
-  system_accent_color: () => null,
 }
 
 function isNotPorted(error) {

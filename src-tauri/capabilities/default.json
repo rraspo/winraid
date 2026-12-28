@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Core permissions for the main window",
-  "windows": ["main"],
+  "description": "Core permissions for the app windows: main, the tray flyout and What's New",
+  "windows": ["main", "tray", "whatsnew"],
   "permissions": ["core:default", "core:window:allow-start-dragging"]
 }

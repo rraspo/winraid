@@ -1,11 +1,12 @@
 mod commands;
 pub mod config;
 pub mod desktop;
+pub mod shell;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use tauri::{Manager, RunEvent};
 
-use tauri::{Emitter, Manager, WindowEvent};
+use desktop::logger::LogLevel;
+use desktop::tray::{second_instance_effects, starts_hidden, START_HIDDEN_ARG};
 
 pub fn run() {
     let ported: fn(tauri::ipc::Invoke) -> bool = tauri::generate_handler![
@@ -16,9 +17,36 @@ pub fn run() {
         commands::window_is_maximized,
         commands::config_get,
         commands::config_set,
+        commands::log_get_path,
+        commands::log_tail,
+        commands::log_reveal,
+        commands::log_clear,
+        commands::log_write,
+        commands::activity_tail,
+        commands::activity_clear,
+        commands::activity_reveal,
+        commands::whatsnew_open,
+        commands::whatsnew_close,
+        commands::tray_open_flyout,
+        commands::tray_show_main,
+        commands::tray_quit,
+        commands::tray_open_connection,
+        commands::system_accent_color,
+        commands::url_fetch,
     ];
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
+        // Registered first, so a second launch is handed to the running
+        // instance before anything else starts in the second process.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(main) = app.get_webview_window(shell::MAIN_WINDOW) {
+                let minimized = main.is_minimized().unwrap_or(false);
+                shell::apply_effects(app, second_instance_effects(minimized));
+            }
+        }))
+        .plugin(tauri_plugin_autostart::Builder::new().args([START_HIDDEN_ARG]).build())
+        .plugin(tauri_plugin_notification::init())
+        .manage(shell::ShellState::default())
         .invoke_handler(move |invoke| {
             // Everything the renderer can call goes through window.winraid, so
             // any app command that is not ported yet is answered here with one
@@ -33,40 +61,57 @@ pub fn run() {
         })
         .setup(|app| {
             // While the port is in progress this build opens the Electron
-            // build's own files in its userData folder (%APPDATA%\WinRaid on
-            // Windows: the per-user config directory plus the product name, as
-            // Electron resolves it) and reads and writes the same config.json
-            // and Local State in place. Nothing is copied or migrated, so both
-            // builds always see the same connections, saved passwords and
-            // pinned host keys, and either can be launched at any time.
+            // build's own files in its userData folder and reads and writes
+            // the same config.json, Local State, logs folder and
+            // activity.json in place. Nothing is copied or migrated, so both
+            // builds always see the same connections, saved passwords, pinned
+            // host keys, logs and activity history, and either can be
+            // launched at any time.
             //
             // WINRAID_USER_DATA points it at another folder instead, the way
             // Electron's --user-data-dir does, so a test run never touches the
             // installed app's files.
-            let override_dir = std::env::var_os("WINRAID_USER_DATA").filter(|dir| !dir.is_empty());
-            let store = match (override_dir, app.path().config_dir()) {
-                (Some(user_data), _) => commands::ConfigStore::open(std::path::Path::new(&user_data)),
-                (None, Ok(config_dir)) => commands::ConfigStore::open(&config_dir.join("WinRaid")),
-                (None, Err(error)) => commands::ConfigStore::unavailable(format!(
-                    "The settings folder could not be located: {error}"
-                )),
+            let handle = app.handle().clone();
+            let user_data = shell::user_data_dir(&handle);
+            let store = match &user_data {
+                Ok(dir) => commands::ConfigStore::open(dir),
+                Err(reason) => commands::ConfigStore::unavailable(reason.clone()),
             };
             app.manage(store);
+            app.manage(shell::LogState::open(user_data.as_deref().ok()));
+            app.manage(shell::ActivityState::open(user_data.as_deref().ok()));
 
-            if let Some(window) = app.get_webview_window("main") {
-                let maximized = Arc::new(AtomicBool::new(window.is_maximized().unwrap_or(false)));
-                let watched = window.clone();
-                window.on_window_event(move |event| {
-                    if let WindowEvent::Resized(_) = event {
-                        let now = watched.is_maximized().unwrap_or(false);
-                        if maximized.swap(now, Ordering::SeqCst) != now {
-                            let _ = watched.emit("window:maximized-changed", now);
-                        }
-                    }
-                });
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            let start_hidden = starts_hidden(&args);
+            let version = handle.package_info().version.to_string();
+            let launch = if start_hidden { " hidden in the tray" } else { "" };
+            shell::log(&handle, LogLevel::Info, &format!("WinRaid {version} (Tauri shell) started{launch}"));
+            match app.state::<commands::ConfigStore>().load_status() {
+                Ok(0) => shell::log(&handle, LogLevel::Info, "Settings loaded"),
+                Ok(unreadable) => shell::log(
+                    &handle,
+                    LogLevel::Warn,
+                    &format!("Settings loaded; {unreadable} saved password(s) could not be read"),
+                ),
+                Err(reason) => shell::log(&handle, LogLevel::Error, &format!("Settings could not be loaded: {reason}")),
             }
+
+            shell::create_main_window(&handle, start_hidden)?;
+            if let Err(error) = shell::create_tray(&handle) {
+                shell::log(&handle, LogLevel::Error, &format!("The tray icon could not be created: {error}"));
+            }
+            shell::carry_over_autostart_once(&handle);
+            shell::whats_new_on_launch(&handle, start_hidden);
+            shell::start_activity_flusher(&handle);
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running the WinRaid Tauri shell");
+        .build(tauri::generate_context!())
+        .expect("error while building the WinRaid Tauri shell");
+
+    app.run(|handle, event| {
+        if let RunEvent::Exit = event {
+            shell::flush_activity(handle);
+            shell::log(handle, LogLevel::Info, "WinRaid quit");
+        }
+    });
 }
