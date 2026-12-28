@@ -145,13 +145,13 @@ async function downloadCandidate({ url, dataDir, request, onProgress, signal, ex
 // keep trying other mirrors. Progress and the abort signal are wired fresh
 // per attempt, so a failed candidate never leaves its byte count in the next
 // one's reported fraction.
-export async function downloadFfmpeg({ dataDir, request, onProgress, signal, checksums = FFMPEG_WIN64_SHA256 }) {
+export async function downloadFfmpeg({ dataDir, request, onProgress, signal, checksums = FFMPEG_WIN64_SHA256, candidates = FFMPEG_WIN64_CANDIDATES }) {
   if (signal?.aborted) return { ok: false, canceled: true }
 
   mkdirSync(join(dataDir, 'ffmpeg'), { recursive: true })
 
   const errors = []
-  for (const url of FFMPEG_WIN64_CANDIDATES) {
+  for (const url of candidates) {
     if (signal?.aborted) return { ok: false, canceled: true }
 
     const result = await downloadCandidate({ url, dataDir, request, onProgress, signal, expectedSha256: checksums[url] })

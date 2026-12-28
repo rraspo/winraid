@@ -20,11 +20,12 @@ vi.mock('child_process', () => {
 })
 
 const { downloadFfmpeg } = await import('./ffmpeg-local.js')
-const { FFMPEG_WIN64_CANDIDATES } = await import('./video-trim.js')
 
 // The stub archive is 1000 zero bytes; every candidate is pinned to its hash so
 // these tests exercise the chain, not the verification (covered separately).
 const STUB_ARCHIVE_SHA256 = createHash('sha256').update(Buffer.alloc(1000)).digest('hex')
+// An explicit chain, so the logic is exercised whatever the shipped list holds.
+const FFMPEG_WIN64_CANDIDATES = ['https://mirror-a.test/ffmpeg.zip', 'https://mirror-b.test/ffmpeg.zip']
 const checksums = Object.fromEntries(FFMPEG_WIN64_CANDIDATES.map((url) => [url, STUB_ARCHIVE_SHA256]))
 
 let dataDir
@@ -94,7 +95,7 @@ describe('downloadFfmpeg candidate chain', () => {
       return respondingRequest({ statusCode: tried.length === 1 ? 404 : 200 })
     })
 
-    const result = await downloadFfmpeg({ dataDir, request, onProgress: vi.fn(), checksums })
+    const result = await downloadFfmpeg({ dataDir, request, onProgress: vi.fn(), checksums, candidates: FFMPEG_WIN64_CANDIDATES })
 
     expect(result.ok).toBe(true)
     expect(tried).toEqual([FFMPEG_WIN64_CANDIDATES[0], FFMPEG_WIN64_CANDIDATES[1]])
@@ -127,7 +128,7 @@ describe('downloadFfmpeg candidate chain', () => {
     const tried = []
     const request = vi.fn((url) => { tried.push(url); return respondingRequest() })
 
-    const result = await downloadFfmpeg({ dataDir, request, onProgress: vi.fn(), checksums })
+    const result = await downloadFfmpeg({ dataDir, request, onProgress: vi.fn(), checksums, candidates: FFMPEG_WIN64_CANDIDATES })
 
     expect(result.ok).toBe(true)
     expect(tried).toEqual([FFMPEG_WIN64_CANDIDATES[0], FFMPEG_WIN64_CANDIDATES[1]])
@@ -138,7 +139,7 @@ describe('downloadFfmpeg candidate chain', () => {
     const tried = []
     const request = vi.fn((url) => { tried.push(url); return respondingRequest() })
 
-    const result = await downloadFfmpeg({ dataDir, request, onProgress: vi.fn(), checksums })
+    const result = await downloadFfmpeg({ dataDir, request, onProgress: vi.fn(), checksums, candidates: FFMPEG_WIN64_CANDIDATES })
 
     expect(result.ok).toBe(false)
     expect(result.canceled).toBeFalsy()
@@ -167,7 +168,7 @@ describe('downloadFfmpeg candidate chain', () => {
       return req
     })
 
-    const result = await downloadFfmpeg({ dataDir, request, onProgress: vi.fn(), signal: controller.signal, checksums })
+    const result = await downloadFfmpeg({ dataDir, request, onProgress: vi.fn(), signal: controller.signal, checksums, candidates: FFMPEG_WIN64_CANDIDATES })
 
     expect(result).toEqual({ ok: false, canceled: true })
     expect(request).toHaveBeenCalledTimes(1)
@@ -184,7 +185,7 @@ describe('downloadFfmpeg candidate chain', () => {
       return respondingRequest({ statusCode: tried.length === 1 ? 404 : 200, bytes: 1000, chunks: 4 })
     })
 
-    const result = await downloadFfmpeg({ dataDir, request, onProgress: (p) => seen.push(p), checksums })
+    const result = await downloadFfmpeg({ dataDir, request, onProgress: (p) => seen.push(p), checksums, candidates: FFMPEG_WIN64_CANDIDATES })
 
     expect(result.ok).toBe(true)
     expect(seen.length).toBeGreaterThan(0)

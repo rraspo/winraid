@@ -20,6 +20,7 @@ const { FFMPEG_WIN64_CANDIDATES, FFMPEG_WIN64_SHA256 } = await import('./video-t
 const ARCHIVE_BYTES = 1000
 const ARCHIVE_SHA256 = createHash('sha256').update(Buffer.alloc(ARCHIVE_BYTES)).digest('hex')
 const [CANDIDATE] = FFMPEG_WIN64_CANDIDATES
+const CHAIN = ['https://mirror-a.test/ffmpeg.zip', 'https://mirror-b.test/ffmpeg.zip']
 
 let dataDir
 
@@ -133,10 +134,11 @@ describe('checksum verification', () => {
 
     const result = await downloadFfmpeg({
       dataDir, request, onProgress: vi.fn(),
-      checksums: { [FFMPEG_WIN64_CANDIDATES[0]]: 'f'.repeat(64), [FFMPEG_WIN64_CANDIDATES[1]]: ARCHIVE_SHA256 },
+      candidates: CHAIN,
+      checksums: { [CHAIN[0]]: 'f'.repeat(64), [CHAIN[1]]: ARCHIVE_SHA256 },
     })
 
     expect(result.ok).toBe(true)
-    expect(tried).toEqual([FFMPEG_WIN64_CANDIDATES[0], FFMPEG_WIN64_CANDIDATES[1]])
+    expect(tried).toEqual([CHAIN[0], CHAIN[1]])
   })
 })

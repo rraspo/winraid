@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest'
 import {
   ffmpegTrimArgs, probeFfmpegCommand, parseFfmpegProbe,
-  FFMPEG_WIN64_CANDIDATES, FFMPEG_PINNED_VERSION,
+  FFMPEG_WIN64_CANDIDATES, FFMPEG_WIN64_SHA256, FFMPEG_PINNED_VERSION,
   ffmpegKeyframeProbeArgs, ffmpegStreamProbeArgs, ffmpegReencodeArgs, ffmpegTailSegmentArgs, ffmpegConcatArgs,
   parseKeyframeTimes, parseVideoStreamInfo, encoderForCodec, planTrim,
   ffmpegFrameProbeArgs, snapCutToFrames, parseVideoFrameRate,
@@ -60,6 +60,14 @@ describe('pinned ffmpeg download candidates', () => {
     expect(FFMPEG_PINNED_VERSION).toMatch(/^\d+\.\d+(\.\d+)?$/)
     for (const url of FFMPEG_WIN64_CANDIDATES) {
       expect(url).toContain(FFMPEG_PINNED_VERSION)
+    }
+  })
+
+  // An archive with no pinned checksum is refused at download time, so a
+  // candidate without one is a dead source that only delays the failure.
+  it('lists only candidates with a pinned checksum', () => {
+    for (const url of FFMPEG_WIN64_CANDIDATES) {
+      expect(FFMPEG_WIN64_SHA256[url]).toMatch(/^[0-9a-f]{64}$/)
     }
   })
 
