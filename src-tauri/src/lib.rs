@@ -38,9 +38,15 @@ pub fn run() {
             // and Local State in place. Nothing is copied or migrated, so both
             // builds always see the same connections, saved passwords and
             // pinned host keys, and either can be launched at any time.
-            let store = match app.path().config_dir() {
-                Ok(config_dir) => commands::ConfigStore::open(&config_dir.join("WinRaid")),
-                Err(error) => commands::ConfigStore::unavailable(format!(
+            //
+            // WINRAID_USER_DATA points it at another folder instead, the way
+            // Electron's --user-data-dir does, so a test run never touches the
+            // installed app's files.
+            let override_dir = std::env::var_os("WINRAID_USER_DATA").filter(|dir| !dir.is_empty());
+            let store = match (override_dir, app.path().config_dir()) {
+                (Some(user_data), _) => commands::ConfigStore::open(std::path::Path::new(&user_data)),
+                (None, Ok(config_dir)) => commands::ConfigStore::open(&config_dir.join("WinRaid")),
+                (None, Err(error)) => commands::ConfigStore::unavailable(format!(
                     "The settings folder could not be located: {error}"
                 )),
             };
