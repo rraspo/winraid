@@ -106,8 +106,8 @@ pub fn run() {
             app.manage(shell::LogState::open(user_data.as_deref().ok()));
             app.manage(shell::ActivityState::open(user_data.as_deref().ok()));
             // The download manager spawns its jobs on the runtime it is made in.
-            let handle = app.handle().clone();
-            let browse = tauri::async_runtime::block_on(async move { browse::BrowseState::new(&handle) });
+            let browse_handle = app.handle().clone();
+            let browse = tauri::async_runtime::block_on(async move { browse::BrowseState::new(&browse_handle) });
             app.manage(browse);
 
             let args: Vec<String> = std::env::args().skip(1).collect();
