@@ -60,8 +60,9 @@
 //   R12 Delete-local connections remove the source (Recycle Bin first, an
 //       outright delete if the bin refuses) only after the upload completed.
 //       Never after a failure, a network requeue or a conflict. A skip deletes
-//       it only when the job resumes its own upload (targetRelPath set): the
-//       remote copy is then the job's, finished before the app went down.
+//       it only on a "move" connection whose job resumes its own upload
+//       (targetRelPath set): the remote copy is then the job's, finished before
+//       the app went down. mirror_clean keeps it on a skip (R13).
 //   R13 mirror_clean also removes emptied parent folders up to, never
 //       including, the watched root, unless keepEmptyDirs; only after a real
 //       transfer (not a skip). Folders that still hold anything stay.
