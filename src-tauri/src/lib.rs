@@ -8,6 +8,7 @@ mod media_runtime;
 pub mod remote;
 pub mod shell;
 pub mod size;
+pub mod transfer;
 pub mod watcher;
 
 use std::sync::Arc;

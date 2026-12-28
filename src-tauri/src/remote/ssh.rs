@@ -24,8 +24,8 @@ use super::{SessionError, SessionErrorKind};
 
 /// Time allowed for the TCP connect, the handshake and authentication.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
-const KEEPALIVE_MAX: usize = 3;
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+pub const KEEPALIVE_MAX: usize = 3;
 /// Bytes asked for by one SFTP read, and how many reads are kept in flight
 /// during a download.
 const READ_CHUNK: u32 = 64 * 1024;

@@ -1,0 +1,128 @@
+//! What a failed transfer carries and how the engine reads it: which errors
+//! mean "the network went away, try again" and the short user-facing text of
+//! the ones that do not (`isNetworkError` and `friendlyError` in
+//! `electron/transfer/engine.js`).
+
+/// A failure from a backend, shaped like the JS errors the engine inspects:
+/// an optional string `code` (`ECONNRESET`, `ENOENT`, `ABORT_ERR`), an optional
+/// numeric SFTP status (`2` no such file, `3` permission denied, `4` failure,
+/// `11` already exists), the local path of a source-side failure and the
+/// message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferError {
+    /// OS-style code such as `ECONNRESET`, `ENOENT`, `EACCES`, `ABORT_ERR`.
+    pub code: Option<String>,
+    /// SFTP status reply code, when the server answered with one.
+    pub status: Option<u32>,
+    /// Set when the error is about reading this local file.
+    pub path: Option<String>,
+    pub message: String,
+}
+
+impl TransferError {
+    /// An error with only a message (`new Error(message)`).
+    pub fn message(message: impl Into<String>) -> TransferError {
+        TransferError { code: None, status: None, path: None, message: message.into() }
+    }
+
+    /// An error with an OS-style code (`Object.assign(new Error(m), { code })`).
+    pub fn os(code: &str, message: impl Into<String>) -> TransferError {
+        TransferError { code: Some(code.to_string()), status: None, path: None, message: message.into() }
+    }
+
+    /// An SFTP status reply from the server.
+    pub fn sftp(status: u32, message: impl Into<String>) -> TransferError {
+        TransferError { code: None, status: Some(status), path: None, message: message.into() }
+    }
+
+    /// A failure reading the local source at `path`, with its OS code.
+    pub fn local(code: &str, path: &str, message: impl Into<String>) -> TransferError {
+        TransferError {
+            code: Some(code.to_string()),
+            status: None,
+            path: Some(path.to_string()),
+            message: message.into(),
+        }
+    }
+
+    /// The error an aborted transfer rejects with: code `ABORT_ERR`, message
+    /// `Transfer interrupted`.
+    pub fn aborted() -> TransferError {
+        TransferError::os("ABORT_ERR", "Transfer interrupted")
+    }
+
+    /// The error a lease's `lost` future resolves with: message
+    /// `Connection lost`, or `Connection lost: <cause>` when the cause is
+    /// known.
+    pub fn connection_lost(cause: Option<&str>) -> TransferError {
+        match cause {
+            Some(cause) if !cause.is_empty() => TransferError::message(format!("Connection lost: {cause}")),
+            _ => TransferError::message("Connection lost"),
+        }
+    }
+}
+
+impl std::fmt::Display for TransferError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TransferError {}
+
+/// The message every login rejection is reduced to; one job's rejection fails
+/// every pending job of that connection with it.
+pub const AUTH_FAILED: &str = "Authentication failed";
+
+/// Codes that mean the connection went away, not that the job is wrong:
+/// `ABORT_ERR ECONNRESET ECONNREFUSED ECONNABORTED ETIMEDOUT EPIPE
+/// EHOSTUNREACH EHOSTDOWN ENETUNREACH ENETDOWN ENOTFOUND EAI_AGAIN`.
+pub const NETWORK_CODES: &[&str] = &[
+    "ABORT_ERR",
+    "ECONNRESET",
+    "ECONNREFUSED",
+    "ECONNABORTED",
+    "ETIMEDOUT",
+    "EPIPE",
+    "EHOSTUNREACH",
+    "EHOSTDOWN",
+    "ENETUNREACH",
+    "ENETDOWN",
+    "ENOTFOUND",
+    "EAI_AGAIN",
+];
+
+/// Message fragments that mean the connection went away: `Keepalive timeout`,
+/// `Timed out while waiting for handshake`, `No response from server`,
+/// `Not connected`, `Connection lost`, `Channel open failure`.
+pub const NETWORK_MESSAGES: &[&str] = &[
+    "Keepalive timeout",
+    "Timed out while waiting for handshake",
+    "No response from server",
+    "Not connected",
+    "Connection lost",
+    "Channel open failure",
+];
+
+/// True when `error.code` is one of [`NETWORK_CODES`] or the message contains
+/// one of [`NETWORK_MESSAGES`] (case-sensitive substring match). A network
+/// error never fails a job: it is requeued (see the engine).
+pub fn is_network_error(_error: &TransferError) -> bool {
+    todo!("is_network_error")
+}
+
+/// The short message a failed job shows, in this order:
+///
+/// 1. code `ENOENT`, or a message starting `ENOENT`: `Source file not found`
+/// 2. message exactly `No such file`: `Remote path not found`
+/// 3. code `ECONNREFUSED` or a message containing it: `Connection refused`
+/// 4. code `ETIMEDOUT`, or a message containing `timed out` or `ETIMEDOUT`:
+///    `Connection timed out`
+/// 5. a message containing `authentication failed` (any case) or
+///    `All configured authentication methods failed`: [`AUTH_FAILED`]
+/// 6. a message containing `Permission denied`: `Permission denied`
+/// 7. otherwise the message as is, cut to 57 characters plus `…` (U+2026)
+///    when longer than 60 characters.
+pub fn friendly_error(_error: &TransferError) -> String {
+    todo!("friendly_error")
+}
