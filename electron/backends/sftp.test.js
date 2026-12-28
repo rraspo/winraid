@@ -257,6 +257,51 @@ describe('SFTP transfer — the pooled connection', () => {
     expect(state.channels).toBe(3)
   })
 
+  it('probes a destination folder once per connection, not once per file', async () => {
+    const backend = createSftpBackend(CFG, freshPool())
+    const folders = new Set(['/base', '/base/batch'])
+    state.statImpl = (remotePath) => {
+      if (folders.has(remotePath)) return { size: 0 }
+      throw notFoundError()
+    }
+
+    for (const name of ['a.mkv', 'b.mkv', 'c.mkv']) {
+      await backend.transfer({ ...job(name), relPath: `batch/${name}` }, vi.fn())
+    }
+
+    expect(state.statCalls.filter((path) => path === '/base/batch')).toHaveLength(1)
+    expect(state.fastPut).toHaveBeenCalledTimes(3)
+  })
+
+  it('recreates a folder removed on the NAS since it was last seen, and uploads once more', async () => {
+    const backend = createSftpBackend(CFG, freshPool())
+    const folders = new Set(['/base', '/base/batch'])
+    state.statImpl = (remotePath) => {
+      if (folders.has(remotePath)) return { size: 0 }
+      throw notFoundError()
+    }
+    state.mkdirImpl = (remotePath) => { folders.add(remotePath) }
+    await backend.transfer({ ...job('a.mkv'), relPath: 'batch/a.mkv' }, vi.fn())
+
+    folders.delete('/base/batch')
+    state.fastPut = vi.fn((localPath, remotePath, opts, done) => {
+      done(folders.has('/base/batch') ? null : notFoundError())
+    })
+    await backend.transfer({ ...job('b.mkv'), relPath: 'batch/b.mkv' }, vi.fn())
+
+    expect(folders.has('/base/batch')).toBe(true)
+    expect(state.fastPut).toHaveBeenCalledTimes(2)
+  })
+
+  it('reports a missing folder it had just checked, without retrying', async () => {
+    const backend = createSftpBackend(CFG, freshPool())
+    state.mkdirImpl = () => {}
+    state.fastPut = vi.fn((localPath, remotePath, opts, done) => done(notFoundError()))
+
+    await expect(backend.transfer({ ...job('a.mkv'), relPath: 'batch/a.mkv' }, vi.fn())).rejects.toMatchObject({ code: 2 })
+    expect(state.fastPut).toHaveBeenCalledTimes(1)
+  })
+
   it('gives the job after an aborted one a fresh channel on the same connection', async () => {
     const backend = createSftpBackend(CFG, freshPool())
     let uploadStarted

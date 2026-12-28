@@ -74,7 +74,7 @@ export function createConnectionPool({ idleMs = IDLE_CLOSE_MS } = {}) {
       const entry = {
         key, signature, client: opened.client, openSession: opened.openSession,
         generation: openedIn, leases: new Set(), idleSessions: [],
-        lastUsed: Date.now(), dead: false,
+        lastUsed: Date.now(), dead: false, shared: {},
       }
       // A link the server closed, or that failed, is forgotten at once, so an
       // idle connection that died is replaced by the next acquire instead of
@@ -136,7 +136,12 @@ export function createConnectionPool({ idleMs = IDLE_CLOSE_MS } = {}) {
    *   client: ssh2-like (end(), on('close'|'error'));
    *   openSession(onLost): Promise<{ session, close() }> opens one session on
    *   the client and calls onLost(cause?) if that session ends on its own
-   * @returns {Promise<{ session: object, lost: Promise<never>, release(): void, discard(): void, retire(): void }>}
+   *
+   * `shared` is an object that lives exactly as long as the connection, the
+   * same one for every lease on it: what the leases learn about the server
+   * (folders known to exist) is kept there and forgotten with the connection.
+   *
+   * @returns {Promise<{ session: object, shared: object, lost: Promise<never>, release(): void, discard(): void, retire(): void }>}
    */
   async function acquire(key, signature, open) {
     let entry = entries.get(key)
@@ -186,6 +191,7 @@ export function createConnectionPool({ idleMs = IDLE_CLOSE_MS } = {}) {
     }
     return {
       session: session.value,
+      shared: entry.shared,
       lost,
       release: () => settle('keep'),
       discard: () => settle('discard'),

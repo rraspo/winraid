@@ -67,7 +67,7 @@ async function transfer(cfg, pool, key, job, onProgress, opts = {}) {
     // lease.lost: the connection closed under the job. A pending SFTP request
     // is not always failed by ssh2 when that happens, so without this race
     // the job could wait for a reply forever.
-    const result = await Promise.race([aborted, lease.lost, uploadJob(cfg, job, onProgress, opts, lease.session)])
+    const result = await Promise.race([aborted, lease.lost, uploadJob(cfg, job, onProgress, opts, lease.session, lease.shared.knownDirs ??= new Set())])
     lease.release()
     return result
   } catch (err) {
@@ -99,7 +99,9 @@ function interruptedError() {
   return Object.assign(new Error('Transfer interrupted'), { code: 'ABORT_ERR' })
 }
 
-async function uploadJob(cfg, job, onProgress, opts, sftp) {
+// knownDirs: remote folders this SSH connection has already seen or created,
+// so a batch into one folder probes it once instead of once per file.
+async function uploadJob(cfg, job, onProgress, opts, sftp, knownDirs) {
   const remoteBase = job.remoteDest ?? cfg.remotePath
   // A persisted targetRelPath means this job already began an upload there —
   // whatever sits at that path is ours to resume, not a foreign duplicate.
@@ -144,8 +146,20 @@ async function uploadJob(cfg, job, onProgress, opts, sftp) {
 
   await opts.onUploadStart?.(targetRel)
   const remoteDir = posix.dirname(remotePath)
-  await mkdirpRemote(sftp, remoteDir)
-  await upload(sftp, job.srcPath, remotePath, onProgress)
+  const dirWasKnown = knownDirs.has(remoteDir)
+  await mkdirpRemote(sftp, remoteDir, knownDirs)
+  try {
+    await upload(sftp, job.srcPath, remotePath, onProgress)
+  } catch (err) {
+    // SFTP "no such file" on a folder taken from the cache: it was removed on
+    // the NAS since this connection last saw it. Check the folders again and
+    // try once more.
+    if (!dirWasKnown || err?.code !== 2) throw err
+    log('info', `SFTP folder gone since last seen, recreating: ${remoteDir}`)
+    knownDirs.clear()
+    await mkdirpRemote(sftp, remoteDir, knownDirs)
+    await upload(sftp, job.srcPath, remotePath, onProgress)
+  }
 
   log('info', `SFTP transfer complete: ${job.filename} → ${remotePath}`)
   return targetRel !== job.relPath ? { renamedTo: targetRel } : {}
@@ -195,13 +209,15 @@ async function connect(cfg) {
  * Recursively create `remotePath` on the SFTP server.
  * Checks existence with stat first to avoid spurious errors.
  */
-async function mkdirpRemote(sftp, remotePath) {
+async function mkdirpRemote(sftp, remotePath, knownDirs) {
   // Already at root — nothing to do
   if (!remotePath || remotePath === '/') return
+  if (knownDirs.has(remotePath)) return
 
   // If it already exists, we're done
   try {
     await sftpStat(sftp, remotePath)
+    knownDirs.add(remotePath)
     return
   } catch {
     // Does not exist — fall through to create it
@@ -210,15 +226,16 @@ async function mkdirpRemote(sftp, remotePath) {
   // Ensure parent exists first
   const parent = posix.dirname(remotePath)
   if (parent !== remotePath) {
-    await mkdirpRemote(sftp, parent)
+    await mkdirpRemote(sftp, parent, knownDirs)
   }
 
   try {
     await sftpMkdir(sftp, remotePath)
   } catch (err) {
-    // Race condition: another process may have created it between our stat and mkdir
+    // Race condition: another job or process created it between our stat and mkdir
     if (err.code !== 4 && err.code !== 11) throw err
   }
+  knownDirs.add(remotePath)
 }
 
 // ---------------------------------------------------------------------------

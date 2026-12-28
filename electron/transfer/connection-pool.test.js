@@ -56,6 +56,21 @@ describe('connection pool', () => {
     expect(pool.size()).toBe(1)
   })
 
+  it('gives every lease on a connection the same shared object, and a new connection a fresh one', async () => {
+    const pool = createConnectionPool()
+    const { open, clients } = opener()
+    const first = await pool.acquire('conn-1', 'sig', open)
+    const beside = await pool.acquire('conn-1', 'sig', open)
+    first.shared.note = 'seen'
+
+    expect(beside.shared).toBe(first.shared)
+    first.release()
+    beside.release()
+    clients[0].emit('close')
+    const fresh = await pool.acquire('conn-1', 'sig', open)
+    expect(fresh.shared).toEqual({})
+  })
+
   it('never shares a connection between two keys', async () => {
     const pool = createConnectionPool()
     const { open } = opener()
