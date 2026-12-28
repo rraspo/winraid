@@ -226,7 +226,7 @@ pub async fn remote_verify_delete(args: Vec<Value>, app: AppHandle) -> Result<Va
             shell::log(
                 &app,
                 LogLevel::Info,
-                &format!("Local files deleted after verification: {} deleted, {} failed", report.deleted, report.errors.len()),
+                &format!("Local files moved to the Recycle Bin after verification: {} moved, {} failed", report.deleted, report.errors.len()),
             );
             success_with(report)
         }

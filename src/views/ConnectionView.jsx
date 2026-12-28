@@ -1051,6 +1051,21 @@ export function VerifyResultDialog({ result, localFolder, remotePath, onEnqueue,
   const [deleting,     setDeleting]     = useState(false)
   const [deleted,      setDeleted]      = useState(null)   // { count, errors[] } once done
   const [confirmedDone, setConfirmedDone] = useState(false)
+  const [mismatchedDone, setMismatchedDone] = useState(false)
+  const [reuploading,    setReuploading]    = useState(false)
+  const [reuploaded,     setReuploaded]     = useState(false)
+
+  // Only the confirmed group may ever be deleted: a file whose NAS copy has a
+  // different size, or that could not be checked, is not known to be backed up.
+  const mismatched = result.mismatched ?? []
+  const unverified = result.unverified ?? []
+
+  async function handleReupload() {
+    setReuploading(true)
+    await onEnqueue(mismatched)
+    setReuploading(false)
+    setReuploaded(true)
+  }
 
   async function handleEnqueue() {
     setEnqueueing(true)
@@ -1081,6 +1096,7 @@ export function VerifyResultDialog({ result, localFolder, remotePath, onEnqueue,
 
   const showNotFound  = result.notFound.length  > 0 && !notFoundDone && notFoundDeleted === null
   const showConfirmed = result.confirmed.length > 0 && !confirmedDone
+  const showMismatched = mismatched.length > 0 && !mismatchedDone && !reuploaded
 
   return createPortal(
     <div className={styles.overlay} onClick={(e) => e.target === e.currentTarget && onClose()}>
@@ -1110,6 +1126,18 @@ export function VerifyResultDialog({ result, localFolder, remotePath, onEnqueue,
               <div className={`${styles.statNum} ${styles.statNumWarn}`}>{result.notFound.length}</div>
               <div className={styles.statLabel}>missing on NAS</div>
             </article>
+            {mismatched.length > 0 && (
+              <article aria-label="Size differs on NAS" className={`${styles.statTile} ${styles.statTileWarn}`}>
+                <div className={`${styles.statNum} ${styles.statNumWarn}`}>{mismatched.length}</div>
+                <div className={styles.statLabel}>size differs on NAS</div>
+              </article>
+            )}
+            {unverified.length > 0 && (
+              <article aria-label="Could not verify" className={`${styles.statTile} ${styles.statTileWarn}`}>
+                <div className={`${styles.statNum} ${styles.statNumWarn}`}>{unverified.length}</div>
+                <div className={styles.statLabel}>could not verify</div>
+              </article>
+            )}
           </div>
 
           {showNotFound && (
@@ -1145,6 +1173,50 @@ export function VerifyResultDialog({ result, localFolder, remotePath, onEnqueue,
                 : enqueued
                   ? `${result.notFound.length} file${result.notFound.length !== 1 ? 's' : ''} enqueued for upload.`
                   : `${result.notFound.length} missing file${result.notFound.length !== 1 ? 's' : ''} ignored.`}
+            </div>
+          )}
+
+          {showMismatched && (
+            <div className={styles.verifySection}>
+              <div className={styles.verifySectionTitle}>
+                Size differs on NAS — {mismatched.length} file{mismatched.length !== 1 ? 's' : ''}
+              </div>
+              <div className={styles.verifyListItems}>
+                {mismatched.slice(0, 20).map((f) => (
+                  <div key={f} className={`${styles.verifyListItem} ${styles.verifyListItemWarn}`}>{f}</div>
+                ))}
+                {mismatched.length > 20 && (
+                  <div className={styles.verifyListMore}>+{mismatched.length - 20} more</div>
+                )}
+              </div>
+              <div className={styles.verifySectionActions}>
+                <Button variant="secondary" size="sm" onClick={() => setMismatchedDone(true)} disabled={reuploading}>
+                  Ignore
+                </Button>
+                <Button variant="primary" size="sm" onClick={handleReupload} disabled={reuploading}>
+                  {reuploading ? 'Enqueueing…' : `Re-upload ${mismatched.length} file${mismatched.length !== 1 ? 's' : ''}`}
+                </Button>
+              </div>
+            </div>
+          )}
+          {!showMismatched && mismatched.length > 0 && (
+            <div className={styles.verifySectionDone}>
+              {reuploaded
+                ? `${mismatched.length} file${mismatched.length !== 1 ? 's' : ''} enqueued for upload.`
+                : `${mismatched.length} file${mismatched.length !== 1 ? 's' : ''} with a different size ignored.`}
+            </div>
+          )}
+
+          {unverified.length > 0 && (
+            <div className={styles.verifySection}>
+              <div className={styles.verifySectionTitle}>
+                Could not verify — {unverified.length} file{unverified.length !== 1 ? 's' : ''}
+              </div>
+              <div className={styles.verifyErrors}>
+                {unverified.map((entry) => (
+                  <div key={entry.file} className={styles.verifyErrorItem}>{entry.file}: {entry.error}</div>
+                ))}
+              </div>
             </div>
           )}
 
@@ -1186,7 +1258,7 @@ export function VerifyResultDialog({ result, localFolder, remotePath, onEnqueue,
             </div>
           )}
 
-          {result.notFound.length === 0 && result.confirmed.length === 0 && (
+          {result.notFound.length === 0 && result.confirmed.length === 0 && mismatched.length === 0 && unverified.length === 0 && (
             <div className={styles.verifySectionDone}>Nothing to action — all files match.</div>
           )}
         </div>

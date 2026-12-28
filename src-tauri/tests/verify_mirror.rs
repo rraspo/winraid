@@ -6,11 +6,13 @@
 mod remote_common;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use remote_common::*;
 use serde_json::json;
-use winraid_lib::verify::{verify_clean, verify_delete, VerifyDeleteFailure};
+use winraid_lib::transfer::local_delete::LocalTrash;
+use winraid_lib::verify::{verify_clean, verify_delete_with, UnverifiedFile, VerifyDeleteFailure};
 
 const BASE: &str = "/mnt/user/media/Backup";
 
@@ -29,6 +31,29 @@ fn text(path: &Path) -> &str {
     path.to_str().expect("temp paths are UTF-8")
 }
 
+/// A Recycle Bin that removes the file and remembers it, so the real bin is
+/// never filled by the test run. `refuse` makes it refuse every file.
+#[derive(Default)]
+struct FakeBin {
+    refuse: bool,
+    trashed: Mutex<Vec<PathBuf>>,
+}
+
+impl LocalTrash for FakeBin {
+    fn trash(&self, path: &Path) -> Result<(), String> {
+        if self.refuse {
+            return Err("the Recycle Bin refused the file".to_string());
+        }
+        fs::remove_file(path).map_err(|error| error.to_string())?;
+        self.trashed.lock().unwrap().push(path.to_path_buf());
+        Ok(())
+    }
+}
+
+fn verify_delete(folder: &str, rel_paths: &[String]) -> Result<winraid_lib::verify::VerifyDeleteReport, String> {
+    verify_delete_with(&FakeBin::default(), folder, rel_paths)
+}
+
 // ---------------------------------------------------------------------------
 // remote:verify-clean
 // ---------------------------------------------------------------------------
@@ -40,7 +65,7 @@ async fn splits_the_local_files_into_those_on_the_nas_and_those_not() {
         write_local(temp.path(), file, "local");
     }
     let nas = FakeNas::new();
-    nas.file(&format!("{BASE}/a.txt"), "remote").file(&format!("{BASE}/sub/deep/c.txt"), "remote");
+    nas.file(&format!("{BASE}/a.txt"), "local").file(&format!("{BASE}/sub/deep/c.txt"), "local");
 
     let report = verify_clean(&*nas, BASE, temp.path()).await.unwrap();
 
@@ -81,32 +106,60 @@ async fn folders_themselves_are_not_reported() {
 }
 
 #[tokio::test]
-async fn a_file_counts_as_confirmed_when_something_exists_at_its_path_whatever_it_holds() {
-    // Existence is all that is compared: size and content are not.
+async fn a_file_is_confirmed_only_when_the_remote_size_equals_the_local_size() {
     let temp = tempfile::tempdir().unwrap();
     write_local(temp.path(), "photo.jpg", "a full-size local photo");
+    write_local(temp.path(), "empty-upload.mkv", "the whole video");
+    write_local(temp.path(), "partial.bin", "0123456789");
     let nas = FakeNas::new();
-    nas.file(&format!("{BASE}/photo.jpg"), "x");
+    nas.file(&format!("{BASE}/photo.jpg"), "a full-size local photo")
+        .file(&format!("{BASE}/empty-upload.mkv"), "")
+        .file(&format!("{BASE}/partial.bin"), "0123");
 
     let report = verify_clean(&*nas, BASE, temp.path()).await.unwrap();
 
     assert_eq!(report.confirmed, ["photo.jpg"]);
-    assert!(report.not_found.is_empty());
+    assert_eq!(sorted(report.mismatched.clone()), ["empty-upload.mkv", "partial.bin"]);
+    assert!(report.not_found.is_empty() && report.unverified.is_empty());
 }
 
 #[tokio::test]
-async fn a_stat_that_fails_for_any_reason_counts_as_not_found() {
+async fn a_remote_folder_where_a_file_belongs_is_mismatched() {
     let temp = tempfile::tempdir().unwrap();
-    write_local(temp.path(), "locked.txt", "x");
-    write_local(temp.path(), "fine.txt", "x");
+    write_local(temp.path(), "a.txt", "x");
     let nas = FakeNas::new();
-    nas.file(&format!("{BASE}/locked.txt"), "x").file(&format!("{BASE}/fine.txt"), "x");
+    nas.dir(&format!("{BASE}/a.txt"));
+
+    let report = verify_clean(&*nas, BASE, temp.path()).await.unwrap();
+
+    assert_eq!(report.mismatched, ["a.txt"]);
+    assert!(report.confirmed.is_empty());
+}
+
+#[tokio::test]
+async fn only_a_missing_file_is_not_found_any_other_stat_failure_is_unverified() {
+    let temp = tempfile::tempdir().unwrap();
+    for file in ["locked.txt", "fine.txt", "gone.txt", "dropped.txt"] {
+        write_local(temp.path(), file, "x");
+    }
+    let nas = FakeNas::new();
+    nas.file(&format!("{BASE}/locked.txt"), "x").file(&format!("{BASE}/fine.txt"), "x").file(&format!("{BASE}/dropped.txt"), "x");
     nas.fail(Op::Stat, &format!("{BASE}/locked.txt"), permission_denied());
+    nas.fail(Op::Stat, &format!("{BASE}/dropped.txt"), channel_lost("connection reset"));
 
     let report = verify_clean(&*nas, BASE, temp.path()).await.unwrap();
 
     assert_eq!(report.confirmed, ["fine.txt"]);
-    assert_eq!(report.not_found, ["locked.txt"]);
+    assert_eq!(report.not_found, ["gone.txt"]);
+    assert_eq!(
+        report.unverified,
+        [
+            UnverifiedFile { file: "dropped.txt".into(), error: "connection reset".into() },
+            UnverifiedFile { file: "locked.txt".into(), error: "Permission denied".into() },
+        ]
+    );
+    assert!(report.mismatched.is_empty());
+    assert_eq!(report.total, 4);
 }
 
 #[tokio::test]
@@ -168,7 +221,10 @@ async fn the_report_serialises_to_the_object_the_dialog_reads() {
 
     let report = verify_clean(&*nas, BASE, temp.path()).await.unwrap();
 
-    assert_eq!(serde_json::to_value(&report).unwrap(), json!({ "total": 1, "confirmed": ["a.txt"], "notFound": [] }));
+    assert_eq!(
+        serde_json::to_value(&report).unwrap(),
+        json!({ "total": 1, "confirmed": ["a.txt"], "notFound": [], "mismatched": [], "unverified": [] })
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -335,4 +391,47 @@ fn a_missing_file_is_an_error_entry_and_the_rest_carry_on_in_order() {
     assert_eq!(failed, ["two.txt", "one.txt"], "the second `one.txt` is already gone");
     assert!(report.errors.iter().all(|failure| !failure.error.is_empty()));
     assert!(!temp.path().join("three.txt").exists());
+}
+
+#[test]
+fn the_files_go_to_the_recycle_bin_not_straight_off_the_disk() {
+    let temp = tempfile::tempdir().unwrap();
+    write_local(temp.path(), "a.txt", "x");
+    write_local(temp.path(), "sub/b.txt", "x");
+    let bin = FakeBin::default();
+
+    let report = verify_delete_with(&bin, text(temp.path()), &["a.txt".to_string(), "sub/b.txt".to_string()]).unwrap();
+
+    assert_eq!(report.deleted, 2);
+    let trashed = bin.trashed.lock().unwrap().clone();
+    assert_eq!(trashed, [temp.path().join("a.txt"), temp.path().join("sub").join("b.txt")]);
+}
+
+#[test]
+fn a_recycle_bin_that_refuses_leaves_the_file_in_place_and_says_why() {
+    let temp = tempfile::tempdir().unwrap();
+    write_local(temp.path(), "a.txt", "precious");
+    let bin = FakeBin { refuse: true, ..FakeBin::default() };
+
+    let report = verify_delete_with(&bin, text(temp.path()), &["a.txt".to_string()]).unwrap();
+
+    assert_eq!(report.deleted, 0);
+    assert_eq!(
+        report.errors,
+        [VerifyDeleteFailure { file: "a.txt".into(), error: "the Recycle Bin refused the file".into() }]
+    );
+    assert_eq!(fs::read_to_string(temp.path().join("a.txt")).unwrap(), "precious");
+}
+
+#[test]
+fn a_folder_is_never_handed_to_the_recycle_bin() {
+    let temp = tempfile::tempdir().unwrap();
+    write_local(temp.path(), "sub/a.txt", "x");
+    let bin = FakeBin::default();
+
+    let report = verify_delete_with(&bin, text(temp.path()), &["sub".to_string()]).unwrap();
+
+    assert_eq!(report.deleted, 0);
+    assert!(bin.trashed.lock().unwrap().is_empty());
+    assert!(temp.path().join("sub").join("a.txt").exists());
 }

@@ -48,6 +48,8 @@ import { createLimiter } from './limiter.js'
 import { shQuote } from './shell-quote.js'
 import { buildRemoteTreeCommand } from './remote-tree-cmd.js'
 import { isWithinBase } from './path-guard.js'
+import { verifyClean, verifyDelete } from './verify-mirror.js'
+import { moveIntoPlace } from './atomic-write.js'
 import { runTrim, shellFromArgs, probeFfmpegCommand, parseFfmpegProbe, FFMPEG_PINNED_VERSION, ffmpegStreamProbeArgs, parseVideoFrameRate } from './video-trim.js'
 import { supportsDisplayRotation, parseRotation, combineRotation, probeRotationCommand, ffmpegRotateCommand, ffmpegRotateArgs } from './video-rotate.js'
 import { runCrop } from './video-crop.js'
@@ -1854,23 +1856,14 @@ function registerIPC() {
       const conn = await _getConnConfig(connectionId)
       const remoteBase = (conn?.sftp?.remotePath || '').replace(/\/+$/, '')
 
-      const confirmed = []
-      const notFound  = []
-
-      for (const localFile of localFiles) {
-        const rel = relative(localFolder, localFile).replace(/\\/g, '/')
-        const remotePath = remoteBase ? `${remoteBase}/${rel}` : `/${rel}`
-        try {
-          await new Promise((res, rej) =>
-            sftp.stat(remotePath, (e) => e ? rej(e) : res())
-          )
-          confirmed.push(rel)
-        } catch {
-          notFound.push(rel)
-        }
-      }
-
-      return { ok: true, total: localFiles.length, confirmed, notFound }
+      const report = await verifyClean({
+        localFolder,
+        localFiles,
+        remoteBase,
+        statRemote: (remotePath) => new Promise((res, rej) => sftp.stat(remotePath, (e, attrs) => (e ? rej(e) : res(attrs)))),
+        localSize: async (abs) => (await statAsync(abs)).size,
+      })
+      return { ok: true, ...report }
     } catch (err) {
       return { ok: false, error: err.message }
     }
@@ -1879,32 +1872,7 @@ function registerIPC() {
   // -- Remote: delete a list of local files after user confirmation ----------
   ipcMain.handle('remote:verify-delete', async (_e, localFolder, relPaths) => {
     try {
-      if (!localFolder) return { ok: false, error: 'No local folder specified.' }
-      const resolvedLF = resolve(localFolder)
-      // Block drive roots (e.g. C:\, D:\, /)
-      if (/^[A-Za-z]:\\?$/.test(resolvedLF) || resolvedLF === '/') {
-        return { ok: false, error: 'Refusing to delete from a drive root.' }
-      }
-
-      let deleted = 0
-      const errors = []
-      for (const rel of relPaths) {
-        const abs = join(resolvedLF, rel)
-        // Path traversal guard
-        if (!isWithinBase(resolvedLF, abs)) {
-          errors.push({ file: rel, error: 'Path traversal blocked.' })
-          continue
-        }
-        try {
-          rmSync(abs)
-          deleted++
-          log('info', `Local file deleted: ${abs}`)
-        } catch (e) {
-          log('error', `Local delete failed: ${abs} — ${e.message}`)
-          errors.push({ file: rel, error: e.message })
-        }
-      }
-      return { ok: true, deleted, errors }
+      return await verifyDelete({ localFolder, relPaths }, { trashItem: (path) => shell.trashItem(path), statLocal: statAsync, log })
     } catch (err) {
       return { ok: false, error: err.message }
     }
@@ -1968,26 +1936,9 @@ function registerIPC() {
       }
 
       if (opts?.atomic) {
-        const renamed = await new Promise((resolve) => {
-          sftp.rename(target, remotePath, (err) => {
-            if (!err) return resolve({ ok: true })
-            // Some servers reject rename when target exists — unlink + rename
-            sftp.unlink(remotePath, (unlinkErr) => {
-              if (unlinkErr) {
-                sftp.unlink(target, () => {})
-                return resolve({ ok: false, error: unlinkErr.message })
-              }
-              sftp.rename(target, remotePath, (err2) => {
-                if (err2) {
-                  sftp.unlink(target, () => {})
-                  return resolve({ ok: false, error: err2.message })
-                }
-                resolve({ ok: true })
-              })
-            })
-          })
-        })
+        const renamed = await moveIntoPlace(sftp, target, remotePath, `${remotePath}.winraid-old-${process.pid}-${Date.now()}`)
         if (!renamed.ok) {
+          sftp.unlink(target, () => {})
           log('error', `Remote binary rename failed [${await _connLabel(connectionId)}]: ${remotePath} — ${renamed.error}`)
           return renamed
         }

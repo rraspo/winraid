@@ -166,7 +166,7 @@ export function createWinraidMock(overrides = {}) {
       move: vi.fn().mockResolvedValue({ ok: true }),
       copy: vi.fn().mockResolvedValue({ ok: true, via: 'ssh cp' }),
       execCapable: vi.fn().mockResolvedValue({ ok: true, capable: true }),
-      verifyClean: vi.fn().mockResolvedValue({ ok: true, total: 0, confirmed: [], notFound: [] }),
+      verifyClean: vi.fn().mockResolvedValue({ ok: true, total: 0, confirmed: [], notFound: [], mismatched: [], unverified: [] }),
       verifyDelete: vi.fn().mockResolvedValue({ ok: true, deleted: 0, errors: [] }),
       diskUsage: vi.fn().mockResolvedValue({ ok: true, total: 10 * 1024 ** 3, used: 4 * 1024 ** 3, free: 6 * 1024 ** 3 }),
       entryInfo: vi.fn().mockResolvedValue({ ok: true, mode: '644', owner: 'user', group: 'users', created: null, isSymlink: false, symlinkTarget: null }),
