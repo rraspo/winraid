@@ -6,6 +6,18 @@
     "command": "app_version"
   },
   {
+    "path": "getAutostart",
+    "kind": "invoke",
+    "channel": "app:getAutostart",
+    "command": "app_get_autostart"
+  },
+  {
+    "path": "setAutostart",
+    "kind": "invoke",
+    "channel": "app:setAutostart",
+    "command": "app_set_autostart"
+  },
+  {
     "path": "window.minimize",
     "kind": "invoke",
     "channel": "window:minimize",

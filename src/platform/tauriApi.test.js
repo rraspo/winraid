@@ -51,7 +51,7 @@ describe('preload coverage', () => {
 
   it('maps every invoke channel to a unique command name', () => {
     const commands = expected.filter((entry) => entry.kind === 'invoke').map((entry) => entry.command)
-    expect(commands).toHaveLength(104)
+    expect(commands).toHaveLength(106)
     expect(new Set(commands).size).toBe(commands.length)
   })
 })

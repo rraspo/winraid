@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tauri_plugin_autostart::ManagerExt;
 
 use crate::browse::BrowseState;
 use crate::config::{Config, ConfigError, ElectronPaths, OsCrypt};
@@ -29,6 +30,8 @@ use crate::watcher::{
 /// invokes is answered with `not_ported`.
 pub const PORTED: &[&str] = &[
     "app_version",
+    "app_get_autostart",
+    "app_set_autostart",
     "window_minimize",
     "window_toggle_maximize",
     "window_close",
@@ -148,6 +151,32 @@ pub fn not_ported(command: &str) -> CommandError {
 #[tauri::command]
 pub fn app_version(app: AppHandle) -> String {
     app.package_info().version.to_string()
+}
+
+/// The `enabled` argument of `app_set_autostart`: only a real boolean `true`
+/// turns it on, anything else (missing, `null`, a string) turns it off.
+pub fn autostart_requested(args: &[Value]) -> bool {
+    matches!(args.first(), Some(Value::Bool(true)))
+}
+
+/// Whether this build is registered to start with Windows.
+#[tauri::command]
+pub fn app_get_autostart(app: AppHandle) -> Result<bool, String> {
+    app.autolaunch().is_enabled().map_err(|error| error.to_string())
+}
+
+/// Registers or removes the startup entry and returns the state the system
+/// reports afterwards, so the renderer shows what is really in effect.
+#[tauri::command]
+pub fn app_set_autostart(app: AppHandle, args: Vec<Value>) -> Result<bool, String> {
+    let launcher = app.autolaunch();
+    if autostart_requested(&args) {
+        launcher.enable()
+    } else {
+        launcher.disable()
+    }
+    .map_err(|error| error.to_string())?;
+    launcher.is_enabled().map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -806,6 +835,22 @@ mod tests {
         assert_eq!(log_tail_count(Some(&json!(0))), 0, "slice(-0) keeps every line");
         assert_eq!(log_tail_count(Some(&json!(null))), 0, "slice(-null) keeps every line");
         assert_eq!(log_tail_count(Some(&json!("abc"))), 0, "slice(NaN) keeps every line");
+    }
+
+    #[test]
+    fn the_autostart_commands_are_ported() {
+        for command in ["app_get_autostart", "app_set_autostart"] {
+            assert!(PORTED.contains(&command), "{command}");
+        }
+    }
+
+    #[test]
+    fn only_a_boolean_true_turns_autostart_on() {
+        assert!(autostart_requested(&[json!(true)]));
+        assert!(!autostart_requested(&[json!(false)]));
+        assert!(!autostart_requested(&[json!(null)]));
+        assert!(!autostart_requested(&[json!("true")]));
+        assert!(!autostart_requested(&[]));
     }
 
     #[test]

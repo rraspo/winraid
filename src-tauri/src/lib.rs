@@ -28,6 +28,8 @@ use desktop::tray::{second_instance_effects, starts_hidden, START_HIDDEN_ARG};
 pub fn run() {
     let ported: fn(tauri::ipc::Invoke) -> bool = tauri::generate_handler![
         commands::app_version,
+        commands::app_get_autostart,
+        commands::app_set_autostart,
         commands::window_minimize,
         commands::window_toggle_maximize,
         commands::window_close,
