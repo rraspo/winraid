@@ -538,7 +538,7 @@ async fn without_ffmpeg_on_the_nas_the_file_is_edited_here_and_sent_back() {
     assert!(matches!(reply, EditReply::Done { .. }), "{reply:?}");
     let temp = temp_sibling_path("/v/a_cropped.mp4", "crop", NOW_MS);
     // Pulled down, edited, pushed to the hidden sibling, moved into place.
-    assert_eq!(nas.nas.calls_of("download"), ["/v/a.mp4"]);
+    assert_eq!(nas.nas.calls_of("download"), ["download /v/a.mp4"]);
     assert_eq!(uploader.uploads.lock().unwrap().iter().map(|(_, remote)| remote.clone()).collect::<Vec<_>>(), [temp.as_str()]);
     assert_eq!(nas.nas.content(&temp), Some(b"edited".to_vec()));
     assert_eq!(nas.commands().last().unwrap(), &format!("mv -f -- '{temp}' '/v/a_cropped.mp4'"));

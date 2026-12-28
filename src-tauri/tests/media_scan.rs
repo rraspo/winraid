@@ -80,7 +80,7 @@ async fn a_scan_that_is_not_recursive_reads_only_the_root() {
     let nas = library();
     let (_, events) = scan(&MediaScans::new(), Some(&*nas), "conn1", "/media", Some(false)).await;
     assert_eq!(found_paths(&events), ["/media/a.mp4", "/media/b.jpg"]);
-    assert_eq!(nas.calls_of("read_dir").len() + nas.calls_of("read_dir_batched").len(), 1);
+    assert_eq!(nas.calls_of("readdir").len(), 1);
 }
 
 #[tokio::test]
