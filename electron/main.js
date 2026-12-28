@@ -41,10 +41,10 @@ import { checkTrashFolder } from './trash-folder-check.js'
 import { resolveTrashFolder, trashContextFor } from './trash-context.js'
 import { execWithTimeout } from './exec-helpers.js'
 import {
-  pickSizeTool, sizeCommand, parseSizeKb, probeCommand, parseProbe,
-  mountsCommand, parseMounts, isMountPoint, toolForPath, levelEntry,
+  pickSizeTool, probeCommand, parseProbe, mountsCommand, parseMounts,
 } from './size-tools.js'
-import { createLimiter } from './limiter.js'
+import { createSizeScanner } from './size-scan.js'
+import { createSizeCache } from './size-cache.js'
 import { shQuote } from './shell-quote.js'
 import { buildRemoteTreeCommand } from './remote-tree-cmd.js'
 import { isWithinBase } from './path-guard.js'
@@ -136,14 +136,8 @@ function sendToRenderer(channel, payload) {
   }
 }
 
-/** Active size scans: connectionId → { cancelled: boolean } */
-const _sizeScans = new Map()
-
 /** Active media scans: connectionId → AbortController */
 const _mediaScans = new Map()
-
-// Names skipped during size scans (NAS metadata that inflates/clutters sizes).
-const _SIZE_IGNORE = new Set(['@eaDir', '#recycle', '.@__thumb'])
 
 // Detected sizing tool per connection (diskus if present, else du). Cached so
 // detection runs once per connection rather than per scan.
@@ -180,30 +174,6 @@ async function _detectFfmpeg(connId, client) {
   return probe
 }
 
-// List immediate children of dirPath with type + (file) size, via SFTP readdir.
-function _readChildren(sftp, dirPath) {
-  return new Promise((resolve, reject) => {
-    sftp.readdir(dirPath, (err, list) => {
-      if (err) return reject(err)
-      const base = dirPath.replace(/\/+$/, '')
-      const out = []
-      for (const e of list ?? []) {
-        const name = e.filename
-        if (!name || name.startsWith('.') || _SIZE_IGNORE.has(name)) continue
-        const mode = e.attrs?.mode ?? 0
-        const isDir = (mode & 0o170000) === 0o040000
-        out.push({
-          name,
-          path: `${base}/${name}`,
-          type: isDir ? 'dir' : 'file',
-          sizeBytes: e.attrs?.size ?? 0,
-        })
-      }
-      resolve(out)
-    })
-  })
-}
-
 // Mount targets on the remote, read once per scan. A remote without
 // /proc/mounts yields [] and sizing falls back to du -x alone.
 async function _readMounts(client) {
@@ -215,81 +185,20 @@ async function _readMounts(client) {
   }
 }
 
-// Every size command on a connection shares one pooled SSH client, and sshd
-// refuses channels past MaxSessions (10 by default) — the SFTP channel,
-// browsing, overlapping scans and drills all count. One limiter per
-// connection keeps sizing under that ceiling however many scans overlap.
-const _SIZE_SLOTS = 4
-const _sizeLimiters = new Map()
-
-function _sizeLimiter(connId) {
-  if (!_sizeLimiters.has(connId)) _sizeLimiters.set(connId, createLimiter(_SIZE_SLOTS))
-  return _sizeLimiters.get(connId)
-}
-
-// Recursive size (KB) of a single path using the detected tool, or null when
-// sizing failed. If a fast tool's output does not parse, fall back to du so
-// results stay correct.
-async function _sizeOne(client, tool, path) {
-  try {
-    const { stdout } = await execWithTimeout(client, sizeCommand(tool, path), 300_000)
-    let kb = parseSizeKb(tool, stdout)
-    if (kb == null && tool !== 'du') {
-      const du = await execWithTimeout(client, sizeCommand('du', path), 300_000)
-      kb = parseSizeKb('du', du.stdout)
-    }
-    return kb ?? 0
-  } catch (err) {
-    log('warn', `[size-scan] size failed: ${path} — ${err?.message ?? err}`)
-    return null
-  }
-}
-
-/**
- * Scan ONE directory level and stream results: list children immediately
- * (files sized from the listing, directories pending at 0), then size each
- * subdirectory with the detected tool through the connection's limiter,
- * emitting each as it resolves. A subdirectory that is another filesystem's
- * mount point is reported with status 'mount' and not walked; one whose
- * sizing fails is reported with status 'failed'. The renderer upserts by
- * path so sizes fill in live. Returns the child count for this level.
- */
-async function _scanSizeLevel({ client, sftp, connectionId, dirPath, tool, mounts, isCancelled, isActive, onProgress }) {
-  const children = await _readChildren(sftp, dirPath)
-  if (isCancelled?.()) return 0
-
-  const isForeignMount = (child) => child.type === 'dir' && isMountPoint(child.path, mounts)
-
-  if (isActive?.() !== false) {
-    sendToRenderer('size:level', {
-      connectionId,
-      parentPath: dirPath,
-      entries: children.map((c) => levelEntry(c, mounts)),
-    })
-  }
-  onProgress?.(dirPath, children.length)
-
-  const limiter = _sizeLimiter(connectionId)
-  const dirs = children.filter((c) => c.type === 'dir' && !isForeignMount(c))
-  await Promise.all(dirs.map((dir) => limiter.run(async () => {
-    if (isCancelled?.()) return
-    _poolTouch(connectionId)
-    const sizeKb = await _sizeOne(client, toolForPath(tool, dir.path, mounts), dir.path)
-    if (isCancelled?.()) return
-    if (isActive?.() !== false) {
-      sendToRenderer('size:level', {
-        connectionId,
-        parentPath: dirPath,
-        entries: [sizeKb == null
-          ? { name: dir.name, path: dir.path, type: 'dir', sizeKb: 0, status: 'failed' }
-          : { name: dir.name, path: dir.path, type: 'dir', sizeKb }],
-      })
-    }
-    onProgress?.(dir.path, children.length)
-  })))
-
-  return children.length
-}
+const _sizeScanner = createSizeScanner({
+  getConnConfig: (connectionId) => _getConnConfig(connectionId),
+  getPoolEntry: async (connectionId) => {
+    const sftp = await _poolGet(connectionId)
+    const entry = _sftpPool.get(connectionId)
+    return entry && sftp ? { sftp, client: entry.client } : null
+  },
+  touch: _poolTouch,
+  detectTool: _detectSizeTool,
+  readMounts: _readMounts,
+  send: sendToRenderer,
+  log,
+  validateRemotePath,
+})
 
 // ---------------------------------------------------------------------------
 // IPC input validation helpers
@@ -2574,125 +2483,9 @@ function registerIPC() {
   // levels load on demand via remote:size-scan-subtree.
   // ---------------------------------------------------------------------------
 
-  ipcMain.handle('remote:size-scan', async (_e, connectionId) => {
-    try {
-      if (typeof connectionId !== 'string' || !connectionId.trim()) return { ok: false, error: 'Invalid connectionId' }
-      const existing = _sizeScans.get(connectionId)
-      if (existing) existing.cancelled = true
-      const conn = await _getConnConfig(connectionId)
-      if (!conn) return { ok: false, error: 'Connection not found' }
-      if (conn.type !== 'sftp') return { ok: false, error: 'Size scan only available for SFTP connections' }
-
-      const sftp = await _poolGet(connectionId)
-      _poolTouch(connectionId)
-      const poolEntry = _sftpPool.get(connectionId)
-      if (!poolEntry || !sftp) return { ok: false, error: 'Connection unavailable' }
-
-      const scanState = { cancelled: false }
-      _sizeScans.set(connectionId, scanState)
-      const isActive = () => _sizeScans.get(connectionId) === scanState
-      const isCancelled = () => scanState.cancelled
-
-      const rootPath  = (conn.sftp?.remotePath || '/').replace(/\/+$/, '') || '/'
-      const startTime = Date.now()
-      const tool = await _detectSizeTool(connectionId, poolEntry.client)
-      const mounts = await _readMounts(poolEntry.client)
-
-      // Liveness heartbeat so the renderer's no-progress watchdog measures
-      // "still working" rather than "level completed".
-      let lastCount = 0
-      let lastPath  = rootPath
-      const keepAlive = setInterval(() => {
-        _poolTouch(connectionId)
-        if (isActive() && !isCancelled()) {
-          sendToRenderer('size:progress', { connectionId, path: lastPath, count: lastCount, elapsedMs: Date.now() - startTime })
-        }
-      }, 10_000)
-
-      try {
-        const totalFolders = await _scanSizeLevel({
-          client: poolEntry.client,
-          sftp,
-          connectionId,
-          dirPath: rootPath,
-          tool,
-          mounts,
-          isCancelled,
-          isActive,
-          onProgress: (path, count) => {
-            lastCount = count
-            lastPath  = path
-            sendToRenderer('size:progress', { connectionId, path, count, elapsedMs: Date.now() - startTime })
-          },
-        })
-
-        if (!scanState.cancelled && isActive()) {
-          sendToRenderer('size:done', { connectionId, totalFolders, elapsedMs: Date.now() - startTime })
-        }
-      } finally {
-        clearInterval(keepAlive)
-      }
-
-      _sizeScans.delete(connectionId)
-      return { ok: true }
-    } catch (err) {
-      _sizeScans.delete(connectionId)
-      sendToRenderer('size:error', { connectionId, error: err.message })
-      log('error', `Size scan failed [${connectionId}]: ${err.message}`)
-      return { ok: false, error: err.message }
-    }
-  })
-
-  // On-demand drill: scans a single subtree without touching the existing
-  // scan state, so the renderer can lazily expand a node the user just
-  // clicked. The size:level events merge into the existing tree on the
-  // renderer side via the parentPath key. No size:done is emitted —
-  // the renderer is already in RESULTS phase.
-  ipcMain.handle('remote:size-scan-subtree', async (_e, connectionId, subRoot) => {
-    try {
-      if (typeof connectionId !== 'string' || !connectionId.trim()) return { ok: false, error: 'Invalid connectionId' }
-      if (typeof subRoot !== 'string' || !subRoot.trim()) return { ok: false, error: 'Invalid subRoot' }
-      if (!validateRemotePath(subRoot)) return { ok: false, error: 'Invalid remote path' }
-      const conn = await _getConnConfig(connectionId)
-      if (!conn) return { ok: false, error: 'Connection not found' }
-      if (conn.type !== 'sftp') return { ok: false, error: 'Only SFTP supported' }
-
-      const sftp = await _poolGet(connectionId)
-      _poolTouch(connectionId)
-      const poolEntry = _sftpPool.get(connectionId)
-      if (!poolEntry || !sftp) return { ok: false, error: 'Connection unavailable' }
-
-      const tool = await _detectSizeTool(connectionId, poolEntry.client)
-      const mounts = await _readMounts(poolEntry.client)
-      const keepAlive = setInterval(() => _poolTouch(connectionId), 10_000)
-      try {
-        await _scanSizeLevel({
-          client: poolEntry.client,
-          sftp,
-          connectionId,
-          dirPath: subRoot.replace(/\/+$/, '') || '/',
-          tool,
-          mounts,
-          isCancelled: () => false,
-        })
-      } finally {
-        clearInterval(keepAlive)
-      }
-      return { ok: true }
-    } catch (err) {
-      log('error', `[size-scan-subtree] failed: ${err.message}`)
-      return { ok: false, error: err.message }
-    }
-  })
-
-  ipcMain.handle('remote:size-cancel', (_e, connectionId) => {
-    if (typeof connectionId !== 'string' || !connectionId.trim()) {
-      return { ok: false }
-    }
-    const scanState = _sizeScans.get(connectionId)
-    if (scanState) scanState.cancelled = true
-    return { ok: true }
-  })
+  ipcMain.handle('remote:size-scan', (_e, connectionId) => _sizeScanner.scan(connectionId))
+  ipcMain.handle('remote:size-scan-subtree', (_e, connectionId, subRoot) => _sizeScanner.scanSubtree(connectionId, subRoot))
+  ipcMain.handle('remote:size-cancel', (_e, connectionId) => _sizeScanner.cancel(connectionId))
 
   // ---------------------------------------------------------------------------
   // Remote: single-entry attributes — permission mode, owner, group, birth
@@ -2798,31 +2591,9 @@ function registerIPC() {
   })
 
   // -- Size scan cache (persist results across restarts) ---------------------
-  const _sizeCacheFile = join(app.getPath('userData'), 'size-cache.json')
-
-  function _readSizeCache() {
-    try { return JSON.parse(readFileSync(_sizeCacheFile, 'utf8')) } catch { return {} }
-  }
-
-  ipcMain.handle('size:load-cache', (_e, connectionId) => {
-    if (typeof connectionId !== 'string' || !connectionId.trim()) return null
-    return _readSizeCache()[connectionId] ?? null
-  })
-
-  ipcMain.handle('size:save-cache', (_e, connectionId, data) => {
-    if (typeof connectionId !== 'string' || !connectionId.trim()) return { ok: false }
-    try {
-      const all = _readSizeCache()
-      all[connectionId] = data
-      writeFileAsync(_sizeCacheFile, JSON.stringify(all)).catch((e) =>
-        log('warn', `size cache write failed: ${e.message}`)
-      )
-      return { ok: true }
-    } catch (e) {
-      log('warn', `size cache save failed: ${e.message}`)
-      return { ok: false }
-    }
-  })
+  const _sizeCache = createSizeCache(join(app.getPath('userData'), 'size-cache.json'), log)
+  ipcMain.handle('size:load-cache', (_e, connectionId) => _sizeCache.load(connectionId))
+  ipcMain.handle('size:save-cache', (_e, connectionId, data) => _sizeCache.save(connectionId, data))
 
   // -- Backup: NAS → local SFTP download -------------------------------------
   ipcMain.handle('backup:run', async (_e, cfg) => {
