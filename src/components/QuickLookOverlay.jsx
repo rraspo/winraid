@@ -12,6 +12,7 @@ import { buildPathSegments } from '../utils/pathSegments'
 import { fileType, getExt, isRotatableVideo } from '../utils/fileTypes'
 import { needsLocalTrimConsent, markLocalTrimAcked, isLocalTrimAcked } from '../utils/localTrimConsent'
 import { nasStreamUrl } from '../utils/nasStream'
+import { describePlaybackIssue } from '../utils/playbackIssue'
 import { computePan } from '../utils/panMath'
 import * as remoteFS from '../services/remoteFS'
 import * as toast from '../services/toast'
@@ -268,8 +269,24 @@ function CropPreview({ crop, onChange, onComplete, aspect, renderMedia }) {
   )
 }
 
-function VideoPreview({ src, loop, zoom, pan, mediaRef, trimming, trimBar, rotatePreviewDegrees }) {
+function VideoPreview({ src, connectionId, remotePath, loop, zoom, pan, mediaRef, trimming, trimBar, rotatePreviewDegrees }) {
   const videoRef = useRef(null)
+  const [verdict, setVerdict] = useState(null)
+  const [mediaErrorCode, setMediaErrorCode] = useState(null)
+
+  // Ask the backend which codecs the file holds, so a format the webview
+  // cannot play is explained instead of showing a black player.
+  useEffect(() => {
+    let cancelled = false
+    setVerdict(null)
+    setMediaErrorCode(null)
+    Promise.resolve(window.winraid?.remote?.mediaPlayability?.(connectionId, remotePath))
+      .then((reply) => { if (!cancelled && reply?.ok) setVerdict({ status: reply.status, codec: reply.codec ?? null }) })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [connectionId, remotePath])
+
+  const issue = describePlaybackIssue({ status: verdict?.status, codec: verdict?.codec, mediaErrorCode })
 
   // Restore saved volume/muted on mount
   useEffect(() => {
@@ -328,8 +345,18 @@ function VideoPreview({ src, loop, zoom, pan, mediaRef, trimming, trimBar, rotat
           loop={loop}
           onVolumeChange={handleVolumeChange}
           onFocus={releaseMediaFocus}
+          onError={(event) => setMediaErrorCode(event.currentTarget.error?.code ?? null)}
           style={rotatedVideoStyle()}
         />
+        {issue && (
+          <div
+            className={[styles.playbackNotice, issue.severity === 'error' ? styles.playbackNoticeError : ''].filter(Boolean).join(' ')}
+            role={issue.severity === 'error' ? 'alert' : 'status'}
+          >
+            <AlertCircle size={14} />
+            <span>{issue.message}</span>
+          </div>
+        )}
         {trimBar}
       </div>
     </div>
@@ -1687,7 +1714,7 @@ export default function QuickLookOverlay({
     }
     switch (type) {
       case 'image': return <ImagePreview src={src} size={file.size ?? 0} zoom={zoom} pan={pan} mediaRef={mediaRef} onContextMenu={handleImageContextMenu} />
-      case 'video': return <VideoPreview src={src} loop={loop && !trimming} zoom={zoom} pan={pan} mediaRef={mediaRef} trimming={trimming} trimBar={trimBar} rotatePreviewDegrees={rotating ? ROTATE_PREVIEW_DEGREES[rotateDirection] : null} />
+      case 'video': return <VideoPreview src={src} connectionId={connectionId} remotePath={file.path} loop={loop && !trimming} zoom={zoom} pan={pan} mediaRef={mediaRef} trimming={trimming} trimBar={trimBar} rotatePreviewDegrees={rotating ? ROTATE_PREVIEW_DEGREES[rotateDirection] : null} />
       case 'audio': return <AudioPreview file={file} src={src} mediaRef={mediaRef} trimming={trimming} trimBar={trimBar} />
       case 'pdf':   return <PdfPreview src={src} remotePath={file.path} />
       case 'text':  return <TextPreview connectionId={connectionId} remotePath={file.path} />

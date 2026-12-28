@@ -15,9 +15,51 @@
 //   mediaErrorCode 1 (aborted), nothing    -> null
 //
 // An 'unplayable' verdict wins over any media error code; 'silent' shows even
-// with no media error (the picture plays, the sound does not). `message` is
-// English, names the codec (uppercase) when one is known, and never contains
-// the text "undefined" or "null".
-export function describePlaybackIssue() {
-  throw new Error('not implemented')
+// with no media error (the picture plays, the sound does not).
+const MEDIA_ERR_NETWORK = 2
+const MEDIA_ERR_DECODE = 3
+const MEDIA_ERR_NOT_SUPPORTED = 4
+
+function codecLabel(codec) {
+  return typeof codec === 'string' && codec.trim() ? codec.trim().toUpperCase() : null
+}
+
+export function describePlaybackIssue({ status, codec, mediaErrorCode } = {}) {
+  const label = codecLabel(codec)
+
+  if (status === 'unplayable') {
+    return {
+      kind: 'unsupported-video',
+      severity: 'error',
+      message: label
+        ? `This video uses the ${label} format, which cannot be played here.`
+        : 'This video uses a format that cannot be played here.',
+    }
+  }
+  if (status === 'risky' && mediaErrorCode === MEDIA_ERR_NOT_SUPPORTED) {
+    return {
+      kind: 'hevc-extension',
+      severity: 'error',
+      message: `This video uses ${label ?? 'HEVC'} (H.265). Install the HEVC Video Extensions from the Microsoft Store to play it.`,
+    }
+  }
+  if (status === 'silent') {
+    return {
+      kind: 'unsupported-audio',
+      severity: 'warning',
+      message: label
+        ? `The ${label} audio in this video cannot be played here, so it will play without sound.`
+        : 'The audio in this video cannot be played here, so it will play without sound.',
+    }
+  }
+  if (mediaErrorCode === MEDIA_ERR_NOT_SUPPORTED) {
+    return { kind: 'unsupported', severity: 'error', message: 'This file cannot be played here: its format is not supported.' }
+  }
+  if (mediaErrorCode === MEDIA_ERR_DECODE) {
+    return { kind: 'decode', severity: 'error', message: 'This file could not be decoded, it may be damaged or use an unsupported feature.' }
+  }
+  if (mediaErrorCode === MEDIA_ERR_NETWORK) {
+    return { kind: 'network', severity: 'error', message: 'The video could not be loaded from the NAS. Check the connection and try again.' }
+  }
+  return null
 }

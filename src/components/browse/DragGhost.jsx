@@ -2,12 +2,12 @@ import { memo, useState } from 'react'
 import { Folder, File, Image, Film } from 'lucide-react'
 import { isImageFile, isVideoFile } from '../../utils/fileTypes'
 import { formatSize } from '../../utils/format'
+import { nasStreamUrl } from '../../utils/nasStream'
 import styles from './DragGhost.module.css'
 
 function thumbSrc(connectionId, entryPath) {
   if (!connectionId || !entryPath) return null
-  const encoded = entryPath.split('/').map(encodeURIComponent).join('/')
-  return `nas-stream://${connectionId}${encoded}?thumb=1`
+  return nasStreamUrl(connectionId, entryPath, { thumb: true })
 }
 
 // Picks the icon to use as the fallback when no thumbnail is rendered

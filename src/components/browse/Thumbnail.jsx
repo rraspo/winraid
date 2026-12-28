@@ -5,6 +5,7 @@ import PdfThumb from './PdfThumb'
 import PdfIcon from './PdfIcon'
 import { isImageFile, isVideoFile, isPdfFile } from '../../utils/fileTypes'
 import { formatDuration, formatVideoResolution } from '../../utils/format'
+import { nasStreamUrl } from '../../utils/nasStream'
 import styles from './Thumbnail.module.css'
 
 const Thumbnail = memo(function Thumbnail({ name, remotePath, connectionId, size, modified, thumbnailsEnabled = true, onMetadata }) {
@@ -24,9 +25,7 @@ const Thumbnail = memo(function Thumbnail({ name, remotePath, connectionId, size
     // render instead of only on mount/unmount.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
-  const encodedPath = remotePath.split('/').map(encodeURIComponent).join('/')
-  const ver    = modified ? `&v=${modified}` : ''
-  const url    = `nas-stream://${connectionId}${encodedPath}?thumb=1${ver}`
+  const url    = nasStreamUrl(connectionId, remotePath, { thumb: true, modified })
   const isGrid = size === 'grid'
   const wrapClass = isGrid ? styles.thumbWrapGrid : styles.thumbWrapList
 
@@ -87,7 +86,7 @@ const Thumbnail = memo(function Thumbnail({ name, remotePath, connectionId, size
     return (
       <span className={wrapClass}>
         <PdfThumb
-          url={`nas-stream://${connectionId}${encodedPath}${modified ? `?v=${modified}` : ''}`}
+          url={nasStreamUrl(connectionId, remotePath, { modified })}
           connectionId={connectionId}
           remotePath={remotePath}
           modified={modified}

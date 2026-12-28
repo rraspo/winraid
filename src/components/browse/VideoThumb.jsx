@@ -99,7 +99,7 @@ const VideoThumb = memo(function VideoThumb({ url, connectionId, remotePath, mod
       .then((cached) => {
         if (cancelled) return
         if (cached?.hit && cached.bytes) {
-          setStill(URL.createObjectURL(new Blob([cached.bytes], { type: 'image/webp' })))
+          setStill(URL.createObjectURL(new Blob([Uint8Array.from(cached.bytes)], { type: 'image/webp' })))
           onMetadataRef.current?.(cached.meta ?? {})
         }
         setLookupDone(true)
