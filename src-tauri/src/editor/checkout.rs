@@ -2,7 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::remote::{RemoteError, RemoteSession};
+use crate::remote::paths::checkout_target;
+use crate::remote::sftp_helpers::remote_walk_create;
+use crate::remote::{check_remote_path, RemoteError, RemoteSession};
 
 /// Recreates the folder structure under `remote_path` as local folders and
 /// returns every local folder created, the checkout's own folder first, each
@@ -31,6 +33,12 @@ pub async fn remote_checkout<S: RemoteSession>(
     remote_path: &str,
     local_root: &Path,
 ) -> Result<Vec<PathBuf>, RemoteError> {
-    let _ = (session, remote_base, remote_path, local_root);
-    todo!("editor::checkout::remote_checkout")
+    check_remote_path(remote_path)?;
+    if local_root.as_os_str().is_empty() {
+        return Err(RemoteError::Refused("Invalid local folder".to_string()));
+    }
+    let Some(target) = checkout_target(remote_base, remote_path, local_root) else {
+        return Err(RemoteError::Refused("Invalid local path".to_string()));
+    };
+    remote_walk_create(session, remote_path, &target).await
 }

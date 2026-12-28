@@ -10,4 +10,5 @@
 //! logging, the activity feed).
 
 pub mod checkout;
+pub(crate) mod commands;
 pub mod files;

@@ -115,6 +115,21 @@ pub const PORTED: &[&str] = &[
     "queue_cancel",
     "queue_pause",
     "queue_resume",
+    "ssh_test",
+    "ssh_scan_configs",
+    "ssh_list_dir",
+    "ssh_mkdir",
+    "remote_read_file",
+    "remote_write_file",
+    "remote_write_file_binary",
+    "remote_checkout",
+    "remote_disk_usage",
+    "remote_verify_clean",
+    "remote_verify_delete",
+    "dialog_select_folder",
+    "dialog_select_download_path",
+    "local_reveal",
+    "image_context_menu",
 ];
 
 #[derive(Debug, Serialize)]

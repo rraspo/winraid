@@ -5,6 +5,9 @@ use std::time::Duration;
 
 use serde::Serialize;
 
+use crate::media::ffmpeg_host::exec_with_timeout;
+use crate::remote::listing::parse_int_prefix;
+use crate::remote::shell_quote::sh_quote;
 use crate::remote::{RemoteError, RemoteSession};
 
 /// How long `df` may run before the call gives up.
@@ -36,6 +39,27 @@ pub struct DiskUsage {
 ///   included). Running longer than [`DF_TIMEOUT`] fails with `SSH exec timed
 ///   out after 60000ms: <command>`.
 pub async fn remote_disk_usage<S: RemoteSession>(session: &S, remote_path: &str) -> Result<DiskUsage, RemoteError> {
-    let _ = (session, remote_path);
-    todo!("disk_usage::remote_disk_usage")
+    let folder = if remote_path.is_empty() { "/" } else { remote_path };
+    let command = format!("df -P -k -- {}", sh_quote(folder).map_err(|error| RemoteError::Refused(error.to_string()))?);
+    let output = exec_with_timeout(session, &command, DF_TIMEOUT).await?;
+
+    let last_line = output.stdout.lines().map(str::trim).rfind(|line| !line.is_empty());
+    let Some(data_line) = last_line else {
+        return Err(RemoteError::Refused("Empty df output".to_string()));
+    };
+    let columns: Vec<&str> = data_line.split_whitespace().collect();
+    if columns.len() < 5 {
+        return Err(RemoteError::Refused("Unexpected df output format".to_string()));
+    }
+    let kibibytes = |column: &str| parse_int_prefix(column).and_then(|number| u64::try_from(number).ok());
+    match (kibibytes(columns[1]), kibibytes(columns[2]), kibibytes(columns[3])) {
+        (Some(total), Some(used), Some(free)) => {
+            Ok(DiskUsage {
+                total: total.saturating_mul(1024),
+                used: used.saturating_mul(1024),
+                free: free.saturating_mul(1024),
+            })
+        }
+        _ => Err(RemoteError::Refused("Could not parse df output".to_string())),
+    }
 }

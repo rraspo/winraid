@@ -3,10 +3,11 @@
 //! `remote:verify-clean` and `remote:verify-delete` handlers of
 //! `electron/main.js`.
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::remote::path_guard::{is_within_base, resolve_lexically};
 use crate::remote::RemoteSession;
 
 /// `{ total, confirmed, notFound }` of a verification (the handler adds
@@ -41,8 +42,39 @@ pub async fn verify_clean<S: RemoteSession>(
     remote_base: &str,
     local_folder: &Path,
 ) -> Result<VerifyCleanReport, String> {
-    let _ = (session, remote_base, local_folder);
-    todo!("verify::verify_clean")
+    let mut local_files = Vec::new();
+    walk_local(local_folder, "", &mut local_files).map_err(|error| format!("Cannot read local folder: {error}"))?;
+
+    let base = remote_base.trim_end_matches('/');
+    let mut confirmed = Vec::new();
+    let mut not_found = Vec::new();
+    for relative in &local_files {
+        match session.stat(&format!("{base}/{relative}")).await {
+            Ok(_) => confirmed.push(relative.clone()),
+            Err(_) => not_found.push(relative.clone()),
+        }
+    }
+    Ok(VerifyCleanReport { total: local_files.len(), confirmed, not_found })
+}
+
+/// Every file under `folder` (a symlink is followed, as `stat` does), as
+/// `/`-separated paths relative to the starting folder, depth first.
+fn walk_local(folder: &Path, prefix: &str, files: &mut Vec<String>) -> std::io::Result<()> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(folder)? {
+        names.push(entry?.file_name());
+    }
+    names.sort();
+    for name in names {
+        let full = folder.join(&name);
+        let relative = format!("{prefix}{}", name.to_string_lossy());
+        if std::fs::metadata(&full)?.is_dir() {
+            walk_local(&full, &format!("{relative}/"), files)?;
+        } else {
+            files.push(relative);
+        }
+    }
+    Ok(())
 }
 
 /// One local file that could not be removed: `{ file, error }`.
@@ -84,6 +116,42 @@ pub struct VerifyDeleteReport {
 ///   each failure adds `{ file: <path as given>, error }` to `errors`, in
 ///   order.
 pub fn verify_delete(local_folder: &str, rel_paths: &[String]) -> Result<VerifyDeleteReport, String> {
-    let _ = (local_folder, rel_paths);
-    todo!("verify::verify_delete")
+    if local_folder.is_empty() {
+        return Err("No local folder specified.".to_string());
+    }
+    let folder = resolve_lexically(Path::new(local_folder)).ok_or_else(|| "Cannot resolve the local folder.".to_string())?;
+    if folder.parent().is_none() {
+        return Err("Refusing to delete from a drive root.".to_string());
+    }
+
+    let mut deleted = 0;
+    let mut errors = Vec::new();
+    for relative in rel_paths {
+        let file = relative.clone();
+        let target = inside_target(&folder, relative).filter(|target| is_within_base(&folder, target));
+        let Some(target) = target else {
+            errors.push(VerifyDeleteFailure { file, error: "Path traversal blocked.".to_string() });
+            continue;
+        };
+        match std::fs::remove_file(&target) {
+            Ok(()) => deleted += 1,
+            Err(error) => errors.push(VerifyDeleteFailure { file, error: error.to_string() }),
+        }
+    }
+    Ok(VerifyDeleteReport { deleted, errors })
+}
+
+/// `relative` joined onto `folder` and resolved lexically. A root or drive
+/// prefix in `relative` is dropped, so the path is always read relative to
+/// the folder and can never name a file elsewhere on the disk.
+fn inside_target(folder: &Path, relative: &str) -> Option<PathBuf> {
+    let mut joined = folder.to_path_buf();
+    for component in Path::new(relative).components() {
+        match component {
+            Component::Normal(name) => joined.push(name),
+            Component::ParentDir => joined.push(".."),
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    resolve_lexically(&joined)
 }

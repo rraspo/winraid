@@ -2,9 +2,9 @@
 
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
-use super::SetupConnector;
+use super::{connect_within, failure_code, target_from_cfg, SetupConnector};
 
 /// Opens a connection with the candidate `cfg`, hangs it up at once and
 /// reports whether it worked. Nothing is read or written on the NAS.
@@ -27,6 +27,18 @@ use super::SetupConnector;
 /// Every connection that was opened is closed exactly once.
 /// Trust-on-first-use pinning of a new host key is the connector's job.
 pub async fn test_connection<C: SetupConnector>(connector: &C, cfg: &Value, timeout: Duration) -> Value {
-    let _ = (connector, cfg, timeout);
-    todo!("setup::ssh_test::test_connection")
+    let target = match target_from_cfg(cfg) {
+        Ok(target) => target,
+        Err(message) => return json!({ "ok": false, "error": message }),
+    };
+    match connect_within(connector, &target, timeout).await {
+        Ok(session) => {
+            connector.close(session).await;
+            json!({ "ok": true })
+        }
+        Err(failure) => match failure_code(&failure.message) {
+            Some(code) => json!({ "ok": false, "error": failure.message, "code": code }),
+            None => json!({ "ok": false, "error": failure.message }),
+        },
+    }
 }

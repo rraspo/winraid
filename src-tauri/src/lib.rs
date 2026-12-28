@@ -8,6 +8,7 @@ pub mod editor;
 pub mod image_menu;
 pub mod media;
 mod media_runtime;
+mod native;
 pub mod pickers;
 pub mod remote;
 pub mod setup;
@@ -113,6 +114,21 @@ pub fn run() {
         transfer::runtime::queue_cancel,
         transfer::runtime::queue_pause,
         transfer::runtime::queue_resume,
+        setup::commands::ssh_test,
+        setup::commands::ssh_scan_configs,
+        setup::commands::ssh_list_dir,
+        setup::commands::ssh_mkdir,
+        editor::commands::remote_read_file,
+        editor::commands::remote_write_file,
+        editor::commands::remote_write_file_binary,
+        editor::commands::remote_checkout,
+        editor::commands::remote_disk_usage,
+        editor::commands::remote_verify_clean,
+        editor::commands::remote_verify_delete,
+        native::dialog_select_folder,
+        native::dialog_select_download_path,
+        native::local_reveal,
+        native::image_context_menu,
     ];
 
     let app = tauri::Builder::default()
@@ -127,10 +143,13 @@ pub fn run() {
         .plugin(tauri_plugin_autostart::Builder::new().args([START_HIDDEN_ARG]).build())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .on_menu_event(|app, event| native::on_menu_event(app, event.id().as_ref()))
         .register_asynchronous_uri_scheme_protocol(media::PROTOCOL_SCHEME, |context, request, responder| {
             media_runtime::serve_protocol(context.app_handle().clone(), request, move |response| responder.respond(response));
         })
         .manage(shell::ShellState::default())
+        .manage(native::ImageMenuState::default())
         .invoke_handler(move |invoke| {
             // Everything the renderer can call goes through window.winraid, so
             // any app command that is not ported yet is answered here with one

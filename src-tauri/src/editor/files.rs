@@ -1,6 +1,6 @@
 //! Reading and writing one remote file for the editors.
 
-use crate::remote::{RemoteError, RemoteSession};
+use crate::remote::{check_remote_path, RemoteError, RemoteSession};
 
 /// The largest file the text editor opens (`MAX_READ_BYTES`): 50 MiB. A file
 /// of exactly this size opens.
@@ -24,9 +24,17 @@ pub const MAX_WRITE_BYTES: usize = 100 * 1024 * 1024;
 /// - A failed `stat` or read fails with the session's message (`No such file`,
 ///   `Permission denied`).
 pub async fn read_text_file<S: RemoteSession>(session: &S, path: &str) -> Result<String, RemoteError> {
-    let _ = (session, path);
-    todo!("editor::files::read_text_file")
+    check_remote_path(path)?;
+    let size = session.stat(path).await?.size.unwrap_or(0);
+    if size > MAX_READ_BYTES {
+        let megabytes = (size + MEBIBYTE / 2) / MEBIBYTE;
+        return Err(RemoteError::Refused(format!("File too large for editor ({megabytes} MB, max 50 MB)")));
+    }
+    let bytes = session.read_file(path).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
+
+const MEBIBYTE: u64 = 1024 * 1024;
 
 /// `remote:write-file`: replaces the file's content with `content` encoded as
 /// UTF-8, in place (one write to `path` itself, no temp file). The file is
@@ -34,8 +42,9 @@ pub async fn read_text_file<S: RemoteSession>(session: &S, path: &str) -> Result
 /// empties the file. Fails with the session's message on error (a missing
 /// folder is `No such file`; nothing is created then).
 pub async fn write_text_file<S: RemoteSession>(session: &S, path: &str, content: &str) -> Result<(), RemoteError> {
-    let _ = (session, path, content);
-    todo!("editor::files::write_text_file")
+    check_remote_path(path)?;
+    session.write_file(path, content.as_bytes()).await?;
+    Ok(())
 }
 
 /// `remote:write-file-binary`: saves bytes (a cropped image, say).
@@ -49,19 +58,70 @@ pub async fn write_text_file<S: RemoteSession>(session: &S, path: &str, content:
 /// Atomic: the bytes are written to a temp file beside the target named
 /// `<path>.winraid-tmp-<process id>-<unix time in ms>`, which is then renamed
 /// over `path`. A server that refuses to rename onto an existing file gets
-/// the fallback: `path` is unlinked and the rename tried once more. On any
-/// failure the temp file is unlinked (best effort, its own failure ignored)
-/// and the failing step's message is returned: a failed temp write returns
-/// the write's message; a failed unlink of `path` returns the unlink's
-/// message and leaves `path` as it was; a failed second rename returns that
-/// rename's message. On success no temp file is left behind and `path` holds
-/// exactly `data`.
+/// the fallback, which never leaves the original without a copy: `path` is
+/// renamed aside to `<path>.winraid-old-<process id>-<unix time in ms>`, the
+/// temp file is renamed into place and only then is the aside copy deleted.
+/// When the second step fails the original is renamed back and the real
+/// error is returned (with where the original is, should even that fail).
+/// The temp file is unlinked (best effort) on every failure, and a stray
+/// aside copy that cannot be deleted after a good save is left alone: the
+/// save itself succeeded.
 pub async fn write_binary_file<S: RemoteSession>(
     session: &S,
     path: &str,
     data: &[u8],
     atomic: bool,
 ) -> Result<(), RemoteError> {
-    let _ = (session, path, data, atomic);
-    todo!("editor::files::write_binary_file")
+    check_remote_path(path)?;
+    if data.is_empty() {
+        return Err(RemoteError::Refused("Empty payload".to_string()));
+    }
+    if data.len() > MAX_WRITE_BYTES {
+        return Err(RemoteError::Refused("Payload too large (max 100 MB)".to_string()));
+    }
+    if !atomic {
+        session.write_file(path, data).await?;
+        return Ok(());
+    }
+
+    let suffix = format!("{}-{}", std::process::id(), unix_millis());
+    let temp = format!("{path}.winraid-tmp-{suffix}");
+    if let Err(error) = session.write_file(&temp, data).await {
+        let _ = session.unlink(&temp).await;
+        return Err(error.into());
+    }
+    let outcome = move_into_place(session, &temp, path, &format!("{path}.winraid-old-{suffix}")).await;
+    if outcome.is_err() {
+        let _ = session.unlink(&temp).await;
+    }
+    outcome
+}
+
+/// Puts `temp` at `path`, keeping a copy of whatever was there until the new
+/// file is in place.
+async fn move_into_place<S: RemoteSession>(
+    session: &S,
+    temp: &str,
+    path: &str,
+    aside: &str,
+) -> Result<(), RemoteError> {
+    if session.rename(temp, path).await.is_ok() {
+        return Ok(());
+    }
+    session.rename(path, aside).await?;
+    if let Err(error) = session.rename(temp, path).await {
+        return Err(match session.rename(aside, path).await {
+            Ok(()) => error.into(),
+            Err(restore_error) => RemoteError::Refused(format!(
+                "{}. The previous version could not be put back ({}) and is kept as {aside}",
+                error.message, restore_error.message
+            )),
+        });
+    }
+    let _ = session.unlink(aside).await;
+    Ok(())
+}
+
+fn unix_millis() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis())
 }

@@ -164,20 +164,20 @@ impl BrowseState {
 
 static NULL: Value = Value::Null;
 
-fn arg(args: &[Value], index: usize) -> &Value {
+pub(crate) fn arg(args: &[Value], index: usize) -> &Value {
     args.get(index).unwrap_or(&NULL)
 }
 
-fn text(value: &Value) -> &str {
+pub(crate) fn text(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
 }
 
-fn failure(message: impl Into<String>) -> Value {
+pub(crate) fn failure(message: impl Into<String>) -> Value {
     json!({ "ok": false, "error": message.into() })
 }
 
 /// `{ ok: true, ...payload }`, with `ok` first as the JS object literal has it.
-fn success_with(payload: impl Serialize) -> Value {
+pub(crate) fn success_with(payload: impl Serialize) -> Value {
     let mut object = Map::new();
     object.insert("ok".to_string(), Value::Bool(true));
     if let Ok(Value::Object(fields)) = serde_json::to_value(payload) {
@@ -186,7 +186,7 @@ fn success_with(payload: impl Serialize) -> Value {
     Value::Object(object)
 }
 
-fn connection_label(app: &AppHandle, connection_id: &str) -> String {
+pub(crate) fn connection_label(app: &AppHandle, connection_id: &str) -> String {
     app.state::<ConfigStore>()
         .connection(connection_id)
         .ok()
@@ -203,7 +203,7 @@ fn log_warning(message: &str) {
     eprintln!("[remote] {message}");
 }
 
-fn is_connection_id(value: &Value) -> bool {
+pub(crate) fn is_connection_id(value: &Value) -> bool {
     value.as_str().is_some_and(|id| !id.trim().is_empty())
 }
 

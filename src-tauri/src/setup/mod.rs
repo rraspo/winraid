@@ -14,6 +14,7 @@
 //! A failure is `{ ok: false, error }` with the message the Electron build
 //! shows; nothing here throws or panics on bad input.
 
+pub(crate) mod commands;
 pub mod dir;
 pub mod ssh_config;
 pub mod ssh_test;
@@ -75,8 +76,34 @@ pub trait SetupConnector: Send + Sync {
 /// absent, not a string or blank) and `keyPath` as given (`None` when absent
 /// or empty). The key file itself is read by the connector.
 pub fn target_from_cfg(cfg: &Value) -> Result<SshTarget, String> {
-    let _ = cfg;
-    todo!("setup::target_from_cfg")
+    let Some(fields) = cfg.as_object() else {
+        return Err("cfg must be a plain object".to_string());
+    };
+    let non_blank = |field: &str| fields.get(field).and_then(Value::as_str).filter(|text| !text.trim().is_empty());
+    let host = non_blank("host").ok_or("cfg.host must be a non-empty string")?;
+    let port = port_from(fields.get("port")).ok_or("cfg.port must be an integer between 1 and 65535")?;
+    let username = non_blank("username").ok_or("cfg.username must be a non-empty string")?;
+    let password = fields
+        .get("password")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|password| !password.is_empty())
+        .map(str::to_string);
+    let key_path = fields.get("keyPath").and_then(Value::as_str).filter(|path| !path.is_empty()).map(str::to_string);
+    Ok(SshTarget { host: host.to_string(), port, username: username.to_string(), password, key_path })
+}
+
+/// `Number(port)` kept to a whole number of 1 to 65535.
+fn port_from(port: Option<&Value>) -> Option<u16> {
+    let number = match port? {
+        Value::Number(number) => number.as_f64()?,
+        Value::String(text) => text.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    if number.fract() != 0.0 || !(1.0..=65535.0).contains(&number) {
+        return None;
+    }
+    Some(number as u16)
 }
 
 /// The `code` the renderer is given for a failed connection, found from the
@@ -85,8 +112,13 @@ pub fn target_from_cfg(cfg: &Value) -> Result<SshTarget, String> {
 /// `The host key for ` and contains ` changed. `), [`KEY_READ_FAILED`] for a
 /// message starting with `Cannot read key file:`, `None` for anything else.
 pub fn failure_code(message: &str) -> Option<&'static str> {
-    let _ = message;
-    todo!("setup::failure_code")
+    if message.starts_with("The host key for ") && message.contains(" changed. ") {
+        Some(HOST_KEY_CHANGED)
+    } else if message.starts_with("Cannot read key file:") {
+        Some(KEY_READ_FAILED)
+    } else {
+        None
+    }
 }
 
 /// Connects through `connector`, giving up after `timeout` with a
@@ -98,6 +130,8 @@ pub async fn connect_within<C: SetupConnector>(
     target: &SshTarget,
     timeout: Duration,
 ) -> Result<Arc<C::Session>, ConnectFailure> {
-    let _ = (connector, target, timeout);
-    todo!("setup::connect_within")
+    match tokio::time::timeout(timeout, connector.connect(target)).await {
+        Ok(outcome) => outcome,
+        Err(_) => Err(ConnectFailure { message: HANDSHAKE_TIMEOUT_MESSAGE.to_string(), io_kind: None }),
+    }
 }

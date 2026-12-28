@@ -5,6 +5,7 @@
 
 use serde_json::Value;
 
+use crate::config::validate_remote_path;
 use crate::remote::RemoteSession;
 
 /// What an item does when picked.
@@ -40,15 +41,28 @@ pub struct ImageMenu {
 /// or `remote_path` failing [`crate::config::validate_remote_path`]. (The
 /// command still replies `{ ok: true }` in both cases.)
 pub fn image_menu_for(connection_id: &Value, remote_path: &Value) -> Option<ImageMenu> {
-    let _ = (connection_id, remote_path);
-    todo!("image_menu::image_menu_for")
+    let connection_id = connection_id.as_str().filter(|id| !id.is_empty())?;
+    if !validate_remote_path(remote_path) {
+        return None;
+    }
+    Some(ImageMenu {
+        connection_id: connection_id.to_string(),
+        remote_path: remote_path.as_str()?.to_string(),
+        items: vec![
+            ImageMenuItem { id: COPY_IMAGE_ID, label: "Copy image", action: ImageMenuAction::CopyImage },
+            ImageMenuItem { id: COPY_ADDRESS_ID, label: "Copy image address", action: ImageMenuAction::CopyAddress },
+        ],
+    })
 }
+
+/// Ids the native menu's items carry.
+pub const COPY_IMAGE_ID: &str = "copy-image";
+pub const COPY_ADDRESS_ID: &str = "copy-image-address";
 
 /// The id-to-action dispatch of a menu event: the item of `menu` with that
 /// id, `None` for an id the menu does not hold.
 pub fn action_for_id(menu: &ImageMenu, id: &str) -> Option<ImageMenuAction> {
-    let _ = (menu, id);
-    todo!("image_menu::action_for_id")
+    menu.items.iter().find(|item| item.id == id).map(|item| item.action)
 }
 
 /// The clipboard the actions write to.
@@ -82,6 +96,33 @@ pub async fn run_image_action<S: RemoteSession>(
     clipboard: &dyn ImageClipboard,
     log: &dyn Fn(&str, &str),
 ) {
-    let _ = (action, menu, session, clipboard, log);
-    todo!("image_menu::run_image_action")
+    let (connection_id, remote_path) = (&menu.connection_id, &menu.remote_path);
+    match action {
+        ImageMenuAction::CopyAddress => {
+            if let Err(error) = clipboard.write_text(remote_path) {
+                log("error", &format!("Copy image address failed [{connection_id}] {remote_path}: {error}"));
+            }
+        }
+        ImageMenuAction::CopyImage => {
+            let Some(session) = session else { return };
+            let bytes = match session.read_file(remote_path).await {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    log("error", &format!("Copy image failed [{connection_id}] {remote_path}: {}", error.message));
+                    return;
+                }
+            };
+            let picture = match image::load_from_memory(&bytes) {
+                Ok(picture) if picture.width() > 0 && picture.height() > 0 => picture.to_rgba8(),
+                _ => {
+                    log("warn", &format!("Copy image: nativeImage failed to decode {remote_path}"));
+                    return;
+                }
+            };
+            match clipboard.write_image(picture.width(), picture.height(), picture.as_raw()) {
+                Ok(()) => log("info", &format!("Copied image to clipboard [{connection_id}]: {remote_path}")),
+                Err(error) => log("error", &format!("Copy image failed [{connection_id}] {remote_path}: {error}")),
+            }
+        }
+    }
 }

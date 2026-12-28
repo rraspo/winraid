@@ -2,9 +2,12 @@
 //! user can start from. Mirrors `parseSshConfig` and the scan loop of
 //! `electron/main.js`.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+
+use crate::remote::listing::parse_int_prefix;
 
 /// One host found in an OpenSSH config, as the renderer receives it:
 /// `{ host, port, username, keyPath, label }`.
@@ -54,8 +57,85 @@ pub struct SshConfigEntry {
 ///
 /// `home` is where `~` in an `IdentityFile` points.
 pub fn parse_ssh_config(content: &str, home: &Path) -> Vec<SshConfigEntry> {
-    let _ = (content, home);
-    todo!("setup::ssh_config::parse_ssh_config")
+    // One group per `Host` line: an entry per non-wildcard token, with the
+    // alias it was written as kept for the label.
+    let mut entries: Vec<(String, SshConfigEntry)> = Vec::new();
+    let mut group: Vec<(String, SshConfigEntry)> = Vec::new();
+
+    for line in content.split('\n') {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(split_at) = line.find(char::is_whitespace) else {
+            continue;
+        };
+        let keyword = line[..split_at].to_lowercase();
+        let value = line[split_at..].trim();
+
+        if keyword == "host" {
+            entries.append(&mut group);
+            for token in value.split_whitespace().filter(|token| !token.contains(['*', '?'])) {
+                let blank = SshConfigEntry {
+                    host: token.to_string(),
+                    port: 22,
+                    username: String::new(),
+                    key_path: String::new(),
+                    label: String::new(),
+                };
+                group.push((token.to_string(), blank));
+            }
+        } else {
+            for (_, entry) in &mut group {
+                match keyword.as_str() {
+                    "hostname" => entry.host = value.to_string(),
+                    "port" => entry.port = port_of(value),
+                    "user" => entry.username = value.to_string(),
+                    "identityfile" => entry.key_path = identity_path(value, home),
+                    _ => {}
+                }
+            }
+        }
+    }
+    entries.append(&mut group);
+
+    entries
+        .into_iter()
+        .filter(|(_, entry)| !entry.host.is_empty() && !entry.host.contains('*'))
+        .map(|(alias, mut entry)| {
+            entry.label = label_of(&alias, &entry);
+            entry
+        })
+        .collect()
+}
+
+/// `parseInt(value, 10) || 22`, kept to what a TCP port can be.
+fn port_of(value: &str) -> u16 {
+    parse_int_prefix(value).and_then(|port| u16::try_from(port).ok()).filter(|port| *port != 0).unwrap_or(22)
+}
+
+/// A leading `~` (and the one separator after it) becomes the home folder.
+fn identity_path(value: &str, home: &Path) -> String {
+    match value.strip_prefix('~') {
+        Some(rest) => home.join(rest.strip_prefix(['/', '\\']).unwrap_or(rest)).to_string_lossy().into_owned(),
+        None => value.to_string(),
+    }
+}
+
+fn label_of(alias: &str, entry: &SshConfigEntry) -> String {
+    let mut label = String::new();
+    if alias != entry.host {
+        label.push_str(alias);
+        label.push_str(" \u{2192} ");
+    }
+    label.push_str(&entry.host);
+    if entry.port != 22 {
+        label.push_str(&format!(":{}", entry.port));
+    }
+    if !entry.username.is_empty() {
+        label.push_str(&format!("  ({})", entry.username));
+    }
+    label
 }
 
 /// The config files the scan looks at, in order: `<home>/.ssh/config`, then,
@@ -63,8 +143,13 @@ pub fn parse_ssh_config(content: &str, home: &Path) -> Vec<SshConfigEntry> {
 /// `Ubuntu-22.04`, `Ubuntu-24.04` and `Debian`, written exactly as
 /// `\\wsl.localhost\<distro>\home\<username>\.ssh\config`.
 pub fn ssh_config_candidates(home: &Path, username: Option<&str>) -> Vec<PathBuf> {
-    let _ = (home, username);
-    todo!("setup::ssh_config::ssh_config_candidates")
+    let mut candidates = vec![home.join(".ssh").join("config")];
+    if let Some(username) = username {
+        for distro in ["Ubuntu", "Ubuntu-22.04", "Ubuntu-24.04", "Debian"] {
+            candidates.push(PathBuf::from(format!(r"\\wsl.localhost\{distro}\home\{username}\.ssh\config")));
+        }
+    }
+    candidates
 }
 
 /// Reads each candidate in order and returns their entries in order, the
@@ -76,6 +161,17 @@ pub fn ssh_config_candidates(home: &Path, username: Option<&str>) -> Vec<PathBuf
 /// File content is read as UTF-8 with invalid bytes replaced, so a stray byte
 /// in a comment costs nothing.
 pub fn scan_config_files(candidates: &[PathBuf], home: &Path) -> Vec<SshConfigEntry> {
-    let _ = (candidates, home);
-    todo!("setup::ssh_config::scan_config_files")
+    let mut seen = HashSet::new();
+    let mut results = Vec::new();
+    for candidate in candidates {
+        let Ok(bytes) = std::fs::read(candidate) else {
+            continue;
+        };
+        for entry in parse_ssh_config(&String::from_utf8_lossy(&bytes), home) {
+            if seen.insert(format!("{}:{}:{}", entry.host, entry.port, entry.username)) {
+                results.push(entry);
+            }
+        }
+    }
+    results
 }
