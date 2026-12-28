@@ -451,8 +451,14 @@ pub fn remote_media_cancel(args: Vec<Value>, media: State<'_, MediaState>) -> Va
 // Probes
 // ---------------------------------------------------------------------------
 
-/// The stream table of a remote file read by the NAS's ffmpeg: `None` without
-/// an SFTP connection, a session or an ffmpeg there.
+/// How much of a file's start the local ffmpeg reads to find its streams when
+/// the NAS has no ffmpeg. A file that keeps its index at the end shows no
+/// streams in it, which reads as "unknown".
+const LOCAL_PROBE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The stream table of a remote file: read by the NAS's ffmpeg, else by this
+/// PC's ffmpeg over the file's first bytes. `None` without an SFTP
+/// connection, a session or any ffmpeg.
 async fn probe_stream_table(
     media: &MediaState,
     browse: &BrowseState,
@@ -464,12 +470,26 @@ async fn probe_stream_table(
         return Ok(None);
     }
     let Ok(session) = browse.pool.get(connection_id).await else { return Ok(None) };
-    if !detect_server_ffmpeg(media, connection_id, &session).await.available {
-        return Ok(None);
+    if detect_server_ffmpeg(media, connection_id, &session).await.available {
+        let line = shell_from_args(&stream_probe_args(remote_path)).map_err(|error| error.to_string())?;
+        let output = exec_with_timeout(&*session, &format!("{line} 2>&1"), PROBE_TIMEOUT).await.map_err(|error| error.message)?;
+        return Ok(Some(format!("{}{}", output.stdout, output.stderr)));
     }
-    let line = shell_from_args(&stream_probe_args(remote_path)).map_err(|error| error.to_string())?;
-    let output = exec_with_timeout(&*session, &format!("{line} 2>&1"), PROBE_TIMEOUT).await.map_err(|error| error.message)?;
-    Ok(Some(format!("{}{}", output.stdout, output.stderr)))
+    let Some(local) = resolve_local_ffmpeg(media, store).await else { return Ok(None) };
+    let head = session.read_range(remote_path, 0, LOCAL_PROBE_BYTES).await.map_err(|error| error.message)?;
+    let extension = remote_path.rsplit_once('.').map(|(_, extension)| format!(".{extension}")).unwrap_or_default();
+    let sample = std::env::temp_dir().join(WORK_FOLDER).join(format!("probe-{}{extension}", now_ms()));
+    if let Some(folder) = sample.parent() {
+        let _ = tokio::fs::create_dir_all(folder).await;
+    }
+    tokio::fs::write(&sample, head).await.map_err(|error| error.to_string())?;
+    let host = LocalFfmpegHost { path: local.path };
+    let probed = host.run(&stream_probe_args(&sample.to_string_lossy()), &mut |_| ControlFlow::Continue(())).await;
+    let _ = tokio::fs::remove_file(&sample).await;
+    match probed {
+        Ok(run) => Ok(Some(run.stderr)),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 #[tauri::command]
@@ -520,6 +540,26 @@ pub async fn remote_media_playability(
 // Edits: trim, rotate, crop
 // ---------------------------------------------------------------------------
 
+/// Lets a progress report through only when the phase or the whole percent
+/// changed: a download reports on every chunk, and the renderer needs a few
+/// hundred events at most.
+#[derive(Default)]
+struct ProgressThrottle {
+    last: Option<(EditPhase, Option<u32>)>,
+}
+
+impl ProgressThrottle {
+    fn should_emit(&mut self, progress: &EditProgress) -> bool {
+        let current = (progress.phase, progress.fraction.map(|fraction| (fraction * 100.0) as u32));
+        if self.last == Some(current) {
+            return false;
+        }
+        self.last = Some(current);
+        true
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn edit(
     label: &str,
     parse: fn(&Value) -> Result<EditRequest, String>,
@@ -572,9 +612,13 @@ async fn edit(
     let progress_app = app.clone();
     let progress_connection = connection_id.clone();
     let progress_path = request.path.clone();
+    let mut throttle = ProgressThrottle::default();
     let mut on_progress = move |progress: EditProgress| {
         if cancel.load(Ordering::SeqCst) {
             return ControlFlow::Break(());
+        }
+        if !throttle.should_emit(&progress) {
+            return ControlFlow::Continue(());
         }
         let phase = match progress.phase {
             EditPhase::Download => "download",
@@ -737,4 +781,24 @@ pub async fn trim_locate_ffmpeg(
         Some(LocalFfmpeg { path: chosen.clone(), source: FfmpegSource::Custom, version: probe.version.clone() });
     log(&app, LogLevel::Info, &format!("ffmpeg located by user for local trims: {chosen} ({})", probe.version.as_deref().unwrap_or("unknown version")));
     Ok(json!({ "ok": true, "path": chosen, "version": probe.version }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(phase: EditPhase, fraction: Option<f64>) -> EditProgress {
+        EditProgress { phase, fraction }
+    }
+
+    #[test]
+    fn a_repeated_report_is_dropped_and_a_change_goes_through() {
+        let mut throttle = ProgressThrottle::default();
+        assert!(throttle.should_emit(&report(EditPhase::Download, None)));
+        assert!(!throttle.should_emit(&report(EditPhase::Download, None)));
+        assert!(throttle.should_emit(&report(EditPhase::Encode, Some(0.0))));
+        assert!(!throttle.should_emit(&report(EditPhase::Encode, Some(0.004))));
+        assert!(throttle.should_emit(&report(EditPhase::Encode, Some(0.5))));
+        assert!(throttle.should_emit(&report(EditPhase::Upload, None)));
+    }
 }
