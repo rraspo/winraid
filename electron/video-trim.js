@@ -420,6 +420,16 @@ export const FFMPEG_WIN64_CANDIDATES = [
   'https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-8.1.2-essentials_build.zip',
 ]
 
+// SHA-256 of each candidate archive as its publisher states it (the digest
+// GitHub records for a release asset, matched against the downloaded bytes).
+// A candidate with no entry has no publisher checksum, and an archive that
+// cannot be verified is not installed. Re-pinning the version means
+// re-pinning these.
+export const FFMPEG_WIN64_SHA256 = {
+  'https://github.com/rraspo/winraid-deps/releases/download/ffmpeg-8.1.2/ffmpeg-8.1.2-win64-ffmpeg-only.zip':
+    'ec6343bcab48d94f1c477bdefdcc7f2118a71cb5fe64814f9f45688581969f59',
+}
+
 export function probeFfmpegCommand() {
   return 'ffmpeg -version'
 }
