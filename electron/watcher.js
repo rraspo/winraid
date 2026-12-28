@@ -2,6 +2,7 @@ import chokidar from 'chokidar'
 import { stat, readdir } from 'fs/promises'
 import { basename, join } from 'path'
 import { log } from './logger.js'
+import { isIgnoredName } from './watch-rules.js'
 
 // ---------------------------------------------------------------------------
 // Tuning constants
@@ -37,10 +38,7 @@ class WatcherInstance {
     // Always ignoreInitial — we run our own directory walk (_scanExisting)
     // which is reliable across chokidar versions on Windows.
     this.watcher = chokidar.watch(folder, {
-      ignored: (filePath) => {
-        const name = basename(filePath)
-        return name.startsWith('.') || name.endsWith('.tmp') || name.endsWith('.part')
-      },
+      ignored: (filePath) => isIgnoredName(basename(filePath)),
       persistent: true,
       ignoreInitial: true,
     })
@@ -119,7 +117,7 @@ class WatcherInstance {
 
       const name = entry.name
       // Apply the same ignore rules as the chokidar watcher
-      if (name.startsWith('.') || name.endsWith('.tmp') || name.endsWith('.part')) continue
+      if (isIgnoredName(name)) continue
 
       const fullPath = join(dir, name)
       if (entry.isDirectory()) {

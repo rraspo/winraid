@@ -59,6 +59,7 @@ import * as watcher from './watcher.js'
 import * as queue from './queue.js'
 import { createAppTransferEngine } from './transfer/app-engine.js'
 import { deletesLocalAfterUpload } from './folder-mode.js'
+import { isExtensionBlocked } from './watch-rules.js'
 import { wireTrayEvents } from './tray-events.js'
 import { watchableConnections } from './watchable.js'
 import { planLaunchWatchers, withWatchIntent, describeBlockedWatcher } from './watcher-startup.js'
@@ -3093,13 +3094,6 @@ function registerIPC() {
  * @param {string} connectionId
  * @returns {(filePath: string, opts: { isInitial: boolean }) => Promise<void>}
  */
-function isExtensionBlocked(filePath, conn) {
-  const ext = extname(filePath).toLowerCase()
-  if (conn.extensions?.length > 0 && !conn.extensions.includes(ext)) return true
-  if (conn.ignoredExtensions?.length > 0 && conn.ignoredExtensions.includes(ext)) return true
-  return false
-}
-
 function makeFileDetectedCallback(connectionId) {
   // Lazy-opened once per watcher start: a checker that probes individual
   // remote paths over a single persistent connection (SFTP) or UNC stat (SMB).
