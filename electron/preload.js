@@ -355,6 +355,12 @@ contextBridge.exposeInMainWorld('winraid', {
     /** Trim a video on the NAS via ffmpeg stream-copy. start/end in seconds. */
     trimVideo: (connId, opts) => ipcRenderer.invoke('remote:trim-video', connId, opts),
     videoFrameRate: (connId, remotePath) => ipcRenderer.invoke('remote:video-frame-rate', connId, remotePath),
+    /** Which codecs a video holds and whether the webview plays them: { ok, status, codec }. */
+    mediaPlayability: (connId, remotePath) => ipcRenderer.invoke('remote:media-playability', connId, remotePath),
+    /** Stop the trim, rotate or crop running on a file. */
+    cancelEdit: (connId, remotePath) => ipcRenderer.invoke('remote:edit-cancel', connId, remotePath),
+    /** Subscribe to edit progress. Payload: { connectionId, path, phase, fraction } */
+    onEditProgress: (cb) => on('edit:progress', cb),
     /** Rotate a video losslessly on the NAS. degrees is a relative clockwise delta: 90 | 180 | 270. */
     rotateVideo: (connId, opts) => ipcRenderer.invoke('remote:rotate-video', connId, opts),
     /** Crop a video spatially on the NAS via ffmpeg re-encode. rect is { x, y, width, height } in source pixels. */

@@ -54,6 +54,7 @@ import { runCrop } from './video-crop.js'
 import { findLocalFfmpeg, downloadFfmpeg, validateFfmpegBinary } from './ffmpeg-local.js'
 import { createWindowOpenHandler, createWillNavigateHandler } from './window-guards.js'
 import { NAS_STREAM_PRIVILEGES, withCors, preflightResponse } from './nas-stream-cors.js'
+import { electronPlayabilityReply, electronCancelEditReply } from './media-replies.js'
 import { init as initIpcBridge, sendToRenderer as sendToMainWindow, notify } from './ipc-bridge.js'
 import * as watcher from './watcher.js'
 import * as queue from './queue.js'
@@ -2222,6 +2223,8 @@ function registerIPC() {
   // a time. Read from the NAS ffmpeg's stream table; without one (or on any
   // failure) it is null and the trim bar steps at an assumed rate, which only
   // affects stepping: the cut itself snaps to the real frames.
+  ipcMain.handle('remote:media-playability', () => electronPlayabilityReply())
+  ipcMain.handle('remote:edit-cancel', () => electronCancelEditReply())
   ipcMain.handle('remote:video-frame-rate', async (_e, connectionId, remotePath) => {
     if (!validateRemotePath(remotePath)) return { ok: false, error: 'Invalid remote path' }
     try {
