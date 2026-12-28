@@ -117,3 +117,8 @@ export function levelEntry(child, mounts) {
     ...(isDir && isMountPoint(child.path, mounts) ? { status: 'mount' } : {}),
   }
 }
+
+/** Message for a folder the scan could not read: names the folder and the reason. */
+export function scanErrorMessage(path, reason) {
+  return `Could not read ${path}: ${reason}`
+}

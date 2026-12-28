@@ -1,6 +1,7 @@
 import { execWithTimeout } from './exec-helpers.js'
 import { createLimiter } from './limiter.js'
-import { sizeCommand, parseSizeKb, isMountPoint, toolForPath, levelEntry } from './size-tools.js'
+import { createLatestRunRegistry } from './latest-run.js'
+import { sizeCommand, parseSizeKb, isMountPoint, toolForPath, levelEntry, scanErrorMessage } from './size-tools.js'
 
 // Names skipped during size scans (NAS metadata that inflates/clutters sizes).
 const SIZE_IGNORE = new Set(['@eaDir', '#recycle', '.@__thumb'])
@@ -36,17 +37,23 @@ function readChildren(sftp, dirPath) {
 }
 
 // Recursive size (KB) of a single path using the detected tool, or null when
-// sizing failed. If a fast tool's output does not parse, fall back to du so
-// results stay correct.
+// sizing failed: a command that errors, or output that is not a size (a
+// failed folder must never read as an empty one). If a fast tool's output does
+// not parse, fall back to du so results stay correct. A non-zero exit that
+// still printed a total (du reports unreadable subfolders that way) is kept.
 async function sizeOne(client, tool, path, log) {
   try {
-    const { stdout } = await execWithTimeout(client, sizeCommand(tool, path), 300_000)
-    let kb = parseSizeKb(tool, stdout)
+    let result = await execWithTimeout(client, sizeCommand(tool, path), 300_000)
+    let kb = parseSizeKb(tool, result.stdout)
     if (kb == null && tool !== 'du') {
-      const du = await execWithTimeout(client, sizeCommand('du', path), 300_000)
-      kb = parseSizeKb('du', du.stdout)
+      result = await execWithTimeout(client, sizeCommand('du', path), 300_000)
+      kb = parseSizeKb('du', result.stdout)
     }
-    return kb ?? 0
+    if (kb == null) {
+      const reason = (result.stderr || '').trim() || (result.code ? `exit code ${result.code}` : 'unreadable output')
+      log('warn', `[size-scan] size failed: ${path} — ${reason}`)
+    }
+    return kb
   } catch (err) {
     log('warn', `[size-scan] size failed: ${path} — ${err?.message ?? err}`)
     return null
@@ -65,8 +72,7 @@ async function sizeOne(client, tool, path, log) {
 export function createSizeScanner(deps) {
   const { getConnConfig, getPoolEntry, touch, detectTool, readMounts, send, log, validateRemotePath } = deps
 
-  /** Active size scans: connectionId → { cancelled: boolean } */
-  const scans = new Map()
+  const scans = createLatestRunRegistry()
   const limiters = new Map()
 
   function limiterFor(connId) {
@@ -84,7 +90,12 @@ export function createSizeScanner(deps) {
    * path so sizes fill in live. Returns the child count for this level.
    */
   async function scanLevel({ client, sftp, connectionId, dirPath, tool, mounts, isCancelled, isActive, onProgress }) {
-    const children = await readChildren(sftp, dirPath)
+    let children
+    try {
+      children = await readChildren(sftp, dirPath)
+    } catch (err) {
+      throw new Error(scanErrorMessage(dirPath, err?.message ?? err))
+    }
     if (isCancelled?.()) return 0
 
     const isForeignMount = (child) => child.type === 'dir' && isMountPoint(child.path, mounts)
@@ -121,22 +132,23 @@ export function createSizeScanner(deps) {
   }
 
   async function scan(connectionId) {
+    let scanState = null
     try {
       if (typeof connectionId !== 'string' || !connectionId.trim()) return { ok: false, error: 'Invalid connectionId' }
-      const existing = scans.get(connectionId)
-      if (existing) existing.cancelled = true
       const conn = await getConnConfig(connectionId)
       if (!conn) return { ok: false, error: 'Connection not found' }
       if (conn.type !== 'sftp') return { ok: false, error: 'Size scan only available for SFTP connections' }
 
       const poolEntry = await getPoolEntry(connectionId)
       touch(connectionId)
-      if (!poolEntry?.sftp) return { ok: false, error: 'Connection unavailable' }
+      if (!poolEntry?.sftp) {
+        send('size:error', { connectionId, error: 'Connection unavailable' })
+        return { ok: false, error: 'Connection unavailable' }
+      }
       const { sftp } = poolEntry
 
-      const scanState = { cancelled: false }
-      scans.set(connectionId, scanState)
-      const isActive = () => scans.get(connectionId) === scanState
+      scanState = scans.begin(connectionId)
+      const isActive = () => scans.isCurrent(connectionId, scanState)
       const isCancelled = () => scanState.cancelled
 
       const rootPath  = (conn.sftp?.remotePath || '/').replace(/\/+$/, '') || '/'
@@ -179,11 +191,14 @@ export function createSizeScanner(deps) {
         clearInterval(keepAlive)
       }
 
-      scans.delete(connectionId)
+      scans.release(connectionId, scanState)
       return { ok: true }
     } catch (err) {
-      scans.delete(connectionId)
-      send('size:error', { connectionId, error: err.message })
+      // A superseded scan's failure is not the current scan's: it must neither
+      // unregister the newer scan nor put an error on the view.
+      const superseded = scanState && !scans.isCurrent(connectionId, scanState)
+      if (scanState) scans.release(connectionId, scanState)
+      if (!superseded) send('size:error', { connectionId, error: err.message })
       log('error', `Size scan failed [${connectionId}]: ${err.message}`)
       return { ok: false, error: err.message }
     }
@@ -232,8 +247,7 @@ export function createSizeScanner(deps) {
 
   function cancel(connectionId) {
     if (typeof connectionId !== 'string' || !connectionId.trim()) return { ok: false }
-    const scanState = scans.get(connectionId)
-    if (scanState) scanState.cancelled = true
+    scans.cancel(connectionId)
     return { ok: true }
   }
 
