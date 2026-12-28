@@ -58,7 +58,8 @@ import { findLocalFfmpeg, downloadFfmpeg, validateFfmpegBinary } from './ffmpeg-
 import { createWindowOpenHandler, createWillNavigateHandler } from './window-guards.js'
 import { createNasStreamServer, thumbCachePath as thumbCachePathIn, fullCachePath as fullCachePathIn } from './nas-stream.js'
 import { NAS_STREAM_PRIVILEGES, withCors, preflightResponse } from './nas-stream-cors.js'
-import { electronPlayabilityReply, electronCancelEditReply } from './media-replies.js'
+import { electronPlayabilityReply } from './media-replies.js'
+import { createEditRegistry } from './edit-registry.js'
 import { init as initIpcBridge, sendToRenderer as sendToMainWindow, notify } from './ipc-bridge.js'
 import * as watcher from './watcher.js'
 import * as queue from './queue.js'
@@ -139,6 +140,8 @@ function sendToRenderer(channel, payload) {
 
 /** Active size scans: connectionId → { cancelled: boolean } */
 const _sizeScans = new Map()
+
+const edits = createEditRegistry()
 
 const mediaScans = createMediaScans({
   walk: mediaWalk,
@@ -2123,7 +2126,7 @@ function registerIPC() {
   // Local-fallback trim: pull the source down, stream-copy on this PC with
   // the resolved local ffmpeg, push the cut back up, then finalize with the
   // same atomic sibling-move the server path uses.
-  async function _localTrim({ connectionId, sftp, client, label, path, outPath, start, end }) {
+  async function _localTrim({ connectionId, sftp, client, label, path, outPath, start, end, signal }) {
     const slash = outPath.lastIndexOf('/')
     const dir   = slash > 0 ? outPath.slice(0, slash) : ''
     const dot   = outPath.lastIndexOf('.')
@@ -2137,11 +2140,12 @@ function registerIPC() {
 
     try {
       await new Promise((resolve, reject) => sftp.fastGet(path, localIn, (err) => (err ? reject(err) : resolve())))
+      signal.throwIfAborted()
 
       const cut = await runTrim({
         input: localIn, output: localOut, start, end,
         exec: (args) => new Promise((resolve, reject) => {
-          const proc = spawn(_localFfmpegPath, args, { windowsHide: true })
+          const proc = spawn(_localFfmpegPath, args, { windowsHide: true, signal })
           // Kept whole, not tailed: the keyframe probe's answer is in the
           // early lines. The cap only guards against a runaway progress log.
           let stderr = ''
@@ -2154,7 +2158,9 @@ function registerIPC() {
       })
       if (!cut.ok) throw new Error(cut.error)
 
+      signal.throwIfAborted()
       await new Promise((resolve, reject) => sftp.fastPut(localOut, remoteTmp, (err) => (err ? reject(err) : resolve())))
+      signal.throwIfAborted()
 
       const mv = await execWithTimeout(client, `mv -f -- ${shQuote(remoteTmp)} ${shQuote(outPath)}`, 60_000)
       if (mv.code !== 0) {
@@ -2184,7 +2190,7 @@ function registerIPC() {
   // failure) it is null and the trim bar steps at an assumed rate, which only
   // affects stepping: the cut itself snaps to the real frames.
   ipcMain.handle('remote:media-playability', () => electronPlayabilityReply())
-  ipcMain.handle('remote:edit-cancel', () => electronCancelEditReply())
+  ipcMain.handle('remote:edit-cancel', (_e, connectionId, remotePath) => edits.cancel(connectionId, remotePath))
   ipcMain.handle('remote:video-frame-rate', async (_e, connectionId, remotePath) => {
     if (!validateRemotePath(remotePath)) return { ok: false, error: 'Invalid remote path' }
     try {
@@ -2204,7 +2210,7 @@ function registerIPC() {
     }
   })
 
-  ipcMain.handle('remote:trim-video', async (_e, connectionId, opts) => {
+  ipcMain.handle('remote:trim-video', edits.guard(async (_e, connectionId, opts, signal) => {
     const { path, outPath, start, end } = opts ?? {}
     if (!validateRemotePath(path) || !validateRemotePath(outPath)) return { ok: false, error: 'Invalid remote path' }
     if (typeof start !== 'number' || typeof end !== 'number' || start < 0 || end <= start) {
@@ -2229,7 +2235,7 @@ function registerIPC() {
         if (_ffmpegDownloadPromise) await _ffmpegDownloadPromise
         const localPath = await _resolveLocalFfmpeg()
         if (!localPath) return { ok: false, error: 'ffmpeg is not available on the NAS or this PC.' }
-        return await _localTrim({ connectionId, sftp, client, label, path, outPath, start, end })
+        return await _localTrim({ connectionId, sftp, client, label, path, outPath, start, end, signal })
       }
 
       // Output to a temp sibling first — ffmpeg must not write the file it reads,
@@ -2245,7 +2251,7 @@ function registerIPC() {
       try {
         const cut = await runTrim({
           input: path, output: tmp, start, end,
-          exec: (args) => execWithTimeout(client, shellFromArgs(args), 600_000),
+          exec: (args) => execWithTimeout(client, shellFromArgs(args), 600_000, signal),
           remove: (target) => new Promise((resolve) => client.exec(`rm -f -- ${shQuote(target)}`, () => resolve())),
           log: (level, msg) => log(level, `${msg} [${label}]`),
         })
@@ -2257,6 +2263,7 @@ function registerIPC() {
 
         // Move temp -> final. mv -f overwrites (SFTP rename does not, by spec),
         // and tmp is a sibling so the move stays on one filesystem (atomic).
+        signal.throwIfAborted()
         const mv = await execWithTimeout(client, `mv -f -- ${shQuote(tmp)} ${shQuote(outPath)}`, 60_000)
         if (mv.code !== 0) {
           client.exec(`rm -f -- ${shQuote(tmp)}`, () => {})
@@ -2277,14 +2284,14 @@ function registerIPC() {
       log('error', `Video trim failed [${label}]: ${err.message}`)
       return { ok: false, error: err.message }
     }
-  })
+  }))
 
   // Local-fallback rotate: pull the source down, probe its current rotation,
   // rewrite it on this PC, push the result back up, then finalize with the
   // same atomic sibling-move the server path uses. The local ffmpeg's era is
   // re-probed unless the binary is the one we downloaded ourselves, whose
   // version is pinned and therefore already known.
-  async function _localRotate({ connectionId, sftp, client, label, path, outPath, degrees }) {
+  async function _localRotate({ connectionId, sftp, client, label, path, outPath, degrees, signal }) {
     const slash = outPath.lastIndexOf('/')
     const dir   = slash > 0 ? outPath.slice(0, slash) : ''
     const dot   = outPath.lastIndexOf('.')
@@ -2298,11 +2305,12 @@ function registerIPC() {
 
     try {
       await new Promise((resolve, reject) => sftp.fastGet(path, localIn, (err) => (err ? reject(err) : resolve())))
+      signal.throwIfAborted()
 
       // ffmpeg -i with no output always exits non-zero; the rotation side
       // data / metadata we need is in stderr regardless of that exit code.
       const probeOut = await new Promise((resolve, reject) => {
-        const proc = spawn(_localFfmpegPath, ['-nostdin', '-hide_banner', '-i', localIn], { windowsHide: true })
+        const proc = spawn(_localFfmpegPath, ['-nostdin', '-hide_banner', '-i', localIn], { windowsHide: true, signal })
         let errOut = ''
         proc.stderr?.on('data', (chunk) => { errOut += chunk })
         proc.on('error', reject)
@@ -2326,7 +2334,7 @@ function registerIPC() {
 
       const args = ffmpegRotateArgs({ input: localIn, output: localOut, degrees: target, modern })
       await new Promise((resolve, reject) => {
-        const proc = spawn(_localFfmpegPath, args, { windowsHide: true })
+        const proc = spawn(_localFfmpegPath, args, { windowsHide: true, signal })
         let errTail = ''
         proc.stderr?.on('data', (chunk) => { errTail = (errTail + chunk).slice(-800) })
         proc.on('error', reject)
@@ -2337,7 +2345,9 @@ function registerIPC() {
         })
       })
 
+      signal.throwIfAborted()
       await new Promise((resolve, reject) => sftp.fastPut(localOut, remoteTmp, (err) => (err ? reject(err) : resolve())))
+      signal.throwIfAborted()
 
       const mv = await execWithTimeout(client, `mv -f -- ${shQuote(remoteTmp)} ${shQuote(outPath)}`, 60_000)
       if (mv.code !== 0) {
@@ -2366,7 +2376,7 @@ function registerIPC() {
 
   // -- Remote: rotate a video losslessly (display-matrix rewrite or legacy
   // metadata tag, chosen by the ffmpeg era) over SSH exec -------------------
-  ipcMain.handle('remote:rotate-video', async (_e, connectionId, opts) => {
+  ipcMain.handle('remote:rotate-video', edits.guard(async (_e, connectionId, opts, signal) => {
     const { path, outPath, degrees } = opts ?? {}
     if (!validateRemotePath(path) || !validateRemotePath(outPath)) return { ok: false, error: 'Invalid remote path' }
     if (degrees !== 90 && degrees !== 180 && degrees !== 270) return { ok: false, error: 'Invalid rotation' }
@@ -2389,7 +2399,7 @@ function registerIPC() {
         if (_ffmpegDownloadPromise) await _ffmpegDownloadPromise
         const localPath = await _resolveLocalFfmpeg()
         if (!localPath) return { ok: false, error: 'ffmpeg is not available on the NAS or this PC.' }
-        return await _localRotate({ connectionId, sftp, client, label, path, outPath, degrees })
+        return await _localRotate({ connectionId, sftp, client, label, path, outPath, degrees, signal })
       }
 
       // Output to a temp sibling first — ffmpeg must not write the file it reads,
@@ -2403,13 +2413,13 @@ function registerIPC() {
       try {
         // ffmpeg -i with no output always exits non-zero; the rotation side
         // data / metadata we need is in stderr regardless of that exit code.
-        const { stderr: probeStderr } = await execWithTimeout(client, probeRotationCommand(path), 30_000)
+        const { stderr: probeStderr } = await execWithTimeout(client, probeRotationCommand(path), 30_000, signal)
         const currentRotation = parseRotation(probeStderr)
         const target = combineRotation(currentRotation, degrees)
         const modern = supportsDisplayRotation(probe.version)
         const cmd = ffmpegRotateCommand({ input: path, output: tmp, degrees: target, modern })
 
-        const { code, stderr } = await execWithTimeout(client, cmd, 600_000)
+        const { code, stderr } = await execWithTimeout(client, cmd, 600_000, signal)
         if (code !== 0) {
           const tail = (stderr || '').trim().split('\n').slice(-3).join(' ').slice(0, 400)
           log('error', `Video rotate failed [${label}]: ffmpeg exited ${code} — ${tail}`)
@@ -2419,6 +2429,7 @@ function registerIPC() {
 
         // Move temp -> final. mv -f overwrites (SFTP rename does not, by spec),
         // and tmp is a sibling so the move stays on one filesystem (atomic).
+        signal.throwIfAborted()
         const mv = await execWithTimeout(client, `mv -f -- ${shQuote(tmp)} ${shQuote(outPath)}`, 60_000)
         if (mv.code !== 0) {
           client.exec(`rm -f -- ${shQuote(tmp)}`, () => {})
@@ -2439,7 +2450,7 @@ function registerIPC() {
       log('error', `Video rotate failed [${label}]: ${err.message}`)
       return { ok: false, error: err.message }
     }
-  })
+  }))
 
   // A crop rect is only ever built from a paused video frame's own dimensions,
   // so anything else (negative, non-integer, too small to encode) is a bug on
@@ -2453,7 +2464,7 @@ function registerIPC() {
   // Local-fallback crop: pull the source down, re-encode with the crop filter
   // on this PC with the resolved local ffmpeg, push the result back up, then
   // finalize with the same atomic sibling-move the server path uses.
-  async function _localCrop({ connectionId, sftp, client, label, path, outPath, rect }) {
+  async function _localCrop({ connectionId, sftp, client, label, path, outPath, rect, signal }) {
     const slash = outPath.lastIndexOf('/')
     const dir   = slash > 0 ? outPath.slice(0, slash) : ''
     const dot   = outPath.lastIndexOf('.')
@@ -2467,11 +2478,12 @@ function registerIPC() {
 
     try {
       await new Promise((resolve, reject) => sftp.fastGet(path, localIn, (err) => (err ? reject(err) : resolve())))
+      signal.throwIfAborted()
 
       const cropped = await runCrop({
         input: localIn, output: localOut, rect,
         exec: (args) => new Promise((resolve, reject) => {
-          const proc = spawn(_localFfmpegPath, args, { windowsHide: true })
+          const proc = spawn(_localFfmpegPath, args, { windowsHide: true, signal })
           let stderr = ''
           proc.stderr?.on('data', (chunk) => { stderr = (stderr + chunk).slice(-1_000_000) })
           proc.on('error', reject)
@@ -2481,7 +2493,9 @@ function registerIPC() {
       })
       if (!cropped.ok) throw new Error(cropped.error)
 
+      signal.throwIfAborted()
       await new Promise((resolve, reject) => sftp.fastPut(localOut, remoteTmp, (err) => (err ? reject(err) : resolve())))
+      signal.throwIfAborted()
 
       const mv = await execWithTimeout(client, `mv -f -- ${shQuote(remoteTmp)} ${shQuote(outPath)}`, 60_000)
       if (mv.code !== 0) {
@@ -2506,7 +2520,7 @@ function registerIPC() {
   }
 
   // -- Remote: crop a video spatially via ffmpeg re-encode over SSH exec ----
-  ipcMain.handle('remote:crop-video', async (_e, connectionId, opts) => {
+  ipcMain.handle('remote:crop-video', edits.guard(async (_e, connectionId, opts, signal) => {
     const { path, outPath, rect } = opts ?? {}
     if (!validateRemotePath(path) || !validateRemotePath(outPath)) return { ok: false, error: 'Invalid remote path' }
     if (!validCropRect(rect)) return { ok: false, error: 'Invalid crop rectangle' }
@@ -2529,7 +2543,7 @@ function registerIPC() {
         if (_ffmpegDownloadPromise) await _ffmpegDownloadPromise
         const localPath = await _resolveLocalFfmpeg()
         if (!localPath) return { ok: false, error: 'ffmpeg is not available on the NAS or this PC.' }
-        return await _localCrop({ connectionId, sftp, client, label, path, outPath, rect })
+        return await _localCrop({ connectionId, sftp, client, label, path, outPath, rect, signal })
       }
 
       // Output to a temp sibling first — ffmpeg must not write the file it reads,
@@ -2543,7 +2557,7 @@ function registerIPC() {
       try {
         const cropped = await runCrop({
           input: path, output: tmp, rect,
-          exec: (args) => execWithTimeout(client, shellFromArgs(args), 600_000),
+          exec: (args) => execWithTimeout(client, shellFromArgs(args), 600_000, signal),
           log: (level, msg) => log(level, `${msg} [${label}]`),
         })
         if (!cropped.ok) {
@@ -2554,6 +2568,7 @@ function registerIPC() {
 
         // Move temp -> final. mv -f overwrites (SFTP rename does not, by spec),
         // and tmp is a sibling so the move stays on one filesystem (atomic).
+        signal.throwIfAborted()
         const mv = await execWithTimeout(client, `mv -f -- ${shQuote(tmp)} ${shQuote(outPath)}`, 60_000)
         if (mv.code !== 0) {
           client.exec(`rm -f -- ${shQuote(tmp)}`, () => {})
@@ -2574,7 +2589,7 @@ function registerIPC() {
       log('error', `Video crop failed [${label}]: ${err.message}`)
       return { ok: false, error: err.message }
     }
-  })
+  }))
 
   // ---------------------------------------------------------------------------
   // Remote: folder size scan — shallow (top level), parallel, streaming.
