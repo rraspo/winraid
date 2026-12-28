@@ -32,6 +32,33 @@ jobs:
       - run: npm ci
       - run: npm test
 
+  # The Tauri shell: Rust tests and lints, built against the renderer bundle it
+  # embeds (tauri's context macro needs that bundle on disk to compile).
+  tauri:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      - run: npm run renderer:tauri:build
+      - run: cargo test --locked
+        working-directory: src-tauri
+      - run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: src-tauri
+
   # A pushed tag ships straight to the auto-updater, so prove the packaged app
   # builds and opens a window before a milestone PR can merge.
   package:
