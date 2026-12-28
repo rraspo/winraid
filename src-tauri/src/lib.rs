@@ -4,6 +4,7 @@ pub mod config;
 pub mod desktop;
 pub mod remote;
 pub mod shell;
+pub mod watcher;
 
 use tauri::{Manager, RunEvent};
 
