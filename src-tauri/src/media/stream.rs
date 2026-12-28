@@ -124,43 +124,49 @@ impl<P: MediaSessionProvider> MediaService<P> {
     /// 1. `OPTIONS`: the preflight reply, the provider is never asked. A
     ///    method other than `GET`, `HEAD`, `OPTIONS`: 405 with
     ///    `Allow: GET, HEAD, OPTIONS`. `HEAD` is a `GET` with an empty body
-    ///    and the same headers.
+    ///    and the same headers (`Content-Length` of the body a GET would
+    ///    carry).
     /// 2. URL ([`parse_stream_url`]): `Invalid` and `BadEncoding` are 400
     ///    `Bad Request`.
-    /// 3. No source for the connection: 404 `Connection not found or
+    /// 3. A request without `Range` whose cache is fresh is answered from the
+    ///    cache before the provider is asked at all, so a cached thumbnail
+    ///    shows with the NAS offline and a grid of cached thumbnails costs no
+    ///    stat. The thumbnail cache (`thumb=1` on an image, served as
+    ///    `image/jpeg`) and the full-size cache (everything else, served with
+    ///    the file's content type, `Content-Length`, `Accept-Ranges: bytes`
+    ///    and `Cache-Control` ([`CACHE_CONTROL`])) follow
+    ///    [`super::freshness::decide_cache_action`] with `v`. A `bust`
+    ///    parameter deletes the cached full-size copy first, so it is never a
+    ///    hit.
+    /// 4. No source for the connection: 404 `Connection not found or
     ///    unavailable`. The pool is touched whenever a source was found.
-    /// 4. `stat` fails with `NoSuchFile` (or any error): 404 `File not
-    ///    found`.
-    /// 5. A `Range` header (any file type, thumbnail or not): the
+    /// 5. `stat` fails (any error): 404 `File not found`.
+    /// 6. A `Range` header (any file type, thumbnail or not): the
     ///    [`super::range::plan_body`] decides. 416 carries `Content-Range:
     ///    bytes */size`; 206 carries `Content-Type` ([`super::mime`]),
     ///    `Content-Length`, `Content-Range`, `Accept-Ranges: bytes` and
-    ///    `Cache-Control` ([`CACHE_CONTROL`]), and its body is exactly the
-    ///    planned bytes. A read that comes back shorter than planned (the file
-    ///    shrank) is answered with the bytes actually read and a
-    ///    `Content-Range`/`Content-Length` that tell the truth; a read of
-    ///    nothing is a 500. Nothing is cached.
-    /// 6. `thumb=1` on an image, no Range: a fresh cached thumbnail
-    ///    ([`super::thumbs`], [`super::freshness`]) is served as `image/jpeg`
-    ///    without any source read. On a miss, at most
+    ///    `Cache-Control`, and its body is exactly the planned bytes. A read
+    ///    that comes back shorter than planned (the file shrank) is answered
+    ///    with the bytes actually read and a `Content-Range`/`Content-Length`
+    ///    that tell the truth; a read of nothing is a 500. Nothing is cached.
+    /// 7. `thumb=1` on an image, no Range, cache miss: at most
     ///    [`THUMBNAIL_CONCURRENCY`] downloads run at once; the whole file is
     ///    read, stored as the full-size copy (stamped with `v` when present),
     ///    thumbnailed to 240 px wide JPEG quality 80 and stored (stamped), and
-    ///    the JPEG is served. An image the decoder cannot read (SVG) is served
-    ///    as it is with its own content type and no thumbnail is stored. A
-    ///    cache that cannot be written (read-only folder, disk full) never
-    ///    fails the reply.
-    /// 7. Everything else without a Range: `bust` first deletes the cached
-    ///    full-size copy; a fresh cached copy is served (200, `Content-Type`,
-    ///    `Content-Length`, `Accept-Ranges: bytes`, `Cache-Control`); on a
-    ///    miss the file is read whole (up to [`super::range::MAX_FULL_BODY_BYTES`],
-    ///    beyond which the plan is a 206 and nothing is cached), served with
-    ///    `Content-Length`, stored as the full-size copy (stamped with `v`) and,
-    ///    for an image whose thumbnail is missing, thumbnailed too. The cache
-    ///    writes finish before `handle` returns.
-    /// 8. A `NoSuchFile` while reading is 404 `File not found`; any other
+    ///    the JPEG is served. An image the decoder cannot read (SVG, garbage)
+    ///    is served as it is with its own content type and no thumbnail is
+    ///    stored.
+    /// 8. Everything else without a Range, cache miss: the file is read whole
+    ///    (up to [`super::range::MAX_FULL_BODY_BYTES`], beyond which the plan
+    ///    is a 206 and nothing is cached), served 200 with `Content-Length`,
+    ///    stored as the full-size copy (stamped with `v`) and, for an image
+    ///    whose thumbnail is missing, thumbnailed too. The cache writes finish
+    ///    before `handle` returns, and a cache that cannot be written
+    ///    (read-only folder, disk full) never fails the reply or leaves a
+    ///    partial file.
+    /// 9. A `NoSuchFile` while reading is 404 `File not found`; any other
     ///    failure (a dropped connection included) is 500 `Internal Server
-    ///    Error`. Neither leaves a partial cache file.
+    ///    Error`. Neither writes a cache file.
     pub async fn handle(&self, _request: MediaRequest) -> MediaResponse {
         todo!("serve a protocol request")
     }
