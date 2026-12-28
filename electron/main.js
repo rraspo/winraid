@@ -17,11 +17,11 @@ import {
   screen,
 } from 'electron'
 import { spawn } from 'child_process'
-import { join, basename, relative, dirname, resolve, sep, extname } from 'path'
+import { join, basename, relative, dirname, resolve, sep } from 'path'
 import { pathToFileURL } from 'url'
 import { readFileSync, existsSync, mkdirSync, rmSync, statSync, utimesSync } from 'fs'
-import { readdir as readdirAsync, stat as statAsync, mkdir as mkdirAsync, writeFile as writeFileAsync, readFile as readFileAsync, access as accessAsync, rm as rmAsync, unlink as unlinkAsync } from 'fs/promises'
-import { createHash, randomUUID } from 'crypto'
+import { readdir as readdirAsync, stat as statAsync, mkdir as mkdirAsync, writeFile as writeFileAsync, rm as rmAsync, unlink as unlinkAsync } from 'fs/promises'
+import { randomUUID } from 'crypto'
 import { homedir, userInfo, tmpdir } from 'os'
 import { initLogger, getLogPath, clearLog, log } from './logger.js'
 import { formatRendererLog } from './renderer-log.js'
@@ -55,6 +55,7 @@ import { supportsDisplayRotation, parseRotation, combineRotation, probeRotationC
 import { runCrop } from './video-crop.js'
 import { findLocalFfmpeg, downloadFfmpeg, validateFfmpegBinary } from './ffmpeg-local.js'
 import { createWindowOpenHandler, createWillNavigateHandler } from './window-guards.js'
+import { createNasStreamServer, thumbCachePath as thumbCachePathIn, fullCachePath as fullCachePathIn } from './nas-stream.js'
 import { NAS_STREAM_PRIVILEGES, withCors, preflightResponse } from './nas-stream-cors.js'
 import { electronPlayabilityReply, electronCancelEditReply } from './media-replies.js'
 import { init as initIpcBridge, sendToRenderer as sendToMainWindow, notify } from './ipc-bridge.js'
@@ -67,7 +68,6 @@ import { wireTrayEvents } from './tray-events.js'
 import { watchableConnections } from './watchable.js'
 import { planLaunchWatchers, withWatchIntent, describeBlockedWatcher } from './watcher-startup.js'
 import { CONFIG_SET_ALLOWLIST } from './config-allowlist.js'
-import { decideCacheAction, stampCacheMtime } from './thumb-cache-freshness.js'
 import { saveVideoFrame, loadVideoFrame, removeVideoFrame } from './video-frame-cache.js'
 
 // ---------------------------------------------------------------------------
@@ -3239,45 +3239,6 @@ function registerUpdateIPC() {
 // nas-stream:// custom protocol — streams SFTP files to the renderer
 // ---------------------------------------------------------------------------
 
-// Map of file extension -> MIME type used in Content-Type headers.
-const MIME_BY_EXT = {
-  // Images
-  jpg:  'image/jpeg',
-  jpeg: 'image/jpeg',
-  png:  'image/png',
-  gif:  'image/gif',
-  webp: 'image/webp',
-  svg:  'image/svg+xml',
-  bmp:  'image/bmp',
-  // Video
-  mp4:  'video/mp4',
-  m4v:  'video/mp4',
-  webm: 'video/webm',
-  mov:  'video/quicktime',
-  mkv:  'video/x-matroska',
-  // Audio
-  mp3:  'audio/mpeg',
-  flac: 'audio/flac',
-  wav:  'audio/wav',
-  aac:  'audio/aac',
-  ogg:  'audio/ogg',
-  m4a:  'audio/mp4',
-  opus: 'audio/ogg; codecs=opus',
-  // Documents
-  pdf:  'application/pdf',
-  // Text / code
-  txt:  'text/plain; charset=utf-8',
-  json: 'application/json',
-  xml:  'application/xml',
-}
-
-function mimeForPath(filePath) {
-  const dot = filePath.lastIndexOf('.')
-  if (dot === -1) return 'application/octet-stream'
-  const ext = filePath.slice(dot + 1).toLowerCase()
-  return MIME_BY_EXT[ext] ?? 'application/octet-stream'
-}
-
 // SFTP connection pool — reuses live connections for browsing and remote file
 // operations. Uploads do not use it: the transfer engine keeps its own pool
 // (transfer/connection-pool.js) so a long upload never holds the session a
@@ -3479,126 +3440,17 @@ function emitActivity({ type, connectionId, payload = {}, level = 'info', error 
   }
 }
 
-// Parse a Range header value like "bytes=0-1023".
-// Returns { start, end } or null if the header is absent or unparseable.
-function parseRange(rangeHeader, fileSize) {
-  if (!rangeHeader) return null
-  const m = rangeHeader.match(/^bytes=(\d*)-(\d*)$/)
-  if (!m) return null
-  const start = m[1] ? parseInt(m[1], 10) : 0
-  const end   = m[2] ? parseInt(m[2], 10) : fileSize - 1
-  if (isNaN(start) || isNaN(end) || start > end || end >= fileSize) return null
-  return { start, end }
-}
-
-// Wraps a Node.js Readable into a Web ReadableStream safe for use in
-// Electron protocol handlers. The `cancelled` flag prevents controller calls
-// (enqueue / close / error) after Chromium cancels the request — calling any
-// controller method on a cancelled stream throws a TypeError that crosses the
-// JS/C++ boundary and causes a dangling raw_ptr crash in the renderer process.
-function nodeStreamToReadable(nodeStream) {
-  let cancelled = false
-  return new ReadableStream({
-    start(controller) {
-      nodeStream.on('data',  (chunk) => { if (!cancelled) controller.enqueue(chunk) })
-      nodeStream.on('end',   ()      => { if (!cancelled) controller.close() })
-      nodeStream.on('error', (err)   => { if (!cancelled) controller.error(err) })
-    },
-    cancel() { cancelled = true; nodeStream.destroy() },
-  })
-}
-
-/**
- * Wraps a Node.js readable stream in a WHATWG ReadableStream, forwarding
- * chunks to the controller immediately (so the browser gets bytes as they
- * arrive), while simultaneously collecting chunks for a side-effect cache
- * write that fires after the stream ends.
- *
- * onCached(buf) is called once with the full buffer when the stream ends.
- * It is NOT called if the stream is cancelled or errors.
- */
-function nodeStreamToReadableWithCache(nodeStream, onCached) {
-  let cancelled = false
-  const chunks  = []
-  return new ReadableStream({
-    start(controller) {
-      nodeStream.on('data', (chunk) => {
-        if (cancelled) return
-        chunks.push(chunk)
-        controller.enqueue(chunk)
-      })
-      nodeStream.on('end', () => {
-        if (cancelled) return
-        controller.close()
-        onCached(Buffer.concat(chunks))
-      })
-      nodeStream.on('error', (err) => {
-        if (!cancelled) controller.error(err)
-      })
-    },
-    cancel() {
-      cancelled = true
-      nodeStream.destroy()
-    },
-  })
-}
-
 function thumbsBaseDir() {
   return join(app.getPath('userData'), 'thumbs')
 }
 
-// Returns the absolute path where a thumbnail JPEG for remotePath should be
-// stored under userData/thumbs/{connId}/{sha256(remotePath)}.jpg
 function thumbCachePath(connId, remotePath) {
-  const hash = createHash('sha256').update(remotePath).digest('hex')
-  return join(app.getPath('userData'), 'thumbs', connId, hash + '.jpg')
+  return thumbCachePathIn(thumbsBaseDir(), connId, remotePath)
 }
 
-// Returns the absolute path for the full-resolution cached copy of remotePath,
-// stored under userData/thumbs/{connId}/full/{sha256(remotePath)}.{ext}
 function fullCachePath(connId, remotePath) {
-  const hash = createHash('sha256').update(remotePath).digest('hex')
-  const ext  = extname(remotePath) || ''
-  return join(app.getPath('userData'), 'thumbs', connId, 'full', hash + ext)
+  return fullCachePathIn(thumbsBaseDir(), connId, remotePath)
 }
-
-// The `v` query param carries the remote file's modified time (ms since
-// epoch, matching the `modified` field from the directory listing) so the
-// disk cache can prove it still matches the file it was made from. Missing
-// or non-numeric means the caller can't state what it expects — treated as
-// "no freshness signal" by decideCacheAction, never as a pass.
-function parseRequestedModified(url) {
-  const raw = url.searchParams.get('v')
-  if (raw === null) return null
-  const parsed = Number(raw)
-  return Number.isFinite(parsed) ? parsed : null
-}
-
-// Stats a cache file for decideCacheAction's inputs. Any stat failure —
-// the file is absent, or exists but couldn't be read — collapses to
-// cachedMtime: null, which decideCacheAction always regenerates on; the
-// ENOENT/other distinction only sharpens cacheExists for readability.
-async function statCacheForFreshness(cachePath) {
-  try {
-    const { mtimeMs } = await statAsync(cachePath)
-    return { cacheExists: true, cachedMtime: mtimeMs }
-  } catch (err) {
-    return { cacheExists: err?.code !== 'ENOENT', cachedMtime: null }
-  }
-}
-
-// Thumbnail concurrency semaphore — cap simultaneous SFTP thumbnail downloads
-// so the SSH connection isn't saturated by 20+ parallel reads when a large
-// image folder is opened.
-class _Semaphore {
-  constructor(n) { this._n = n; this._q = [] }
-  acquire() {
-    if (this._n > 0) { this._n--; return Promise.resolve() }
-    return new Promise((r) => this._q.push(r))
-  }
-  release() { if (this._q.length > 0) this._q.shift()(); else this._n++ }
-}
-const _thumbSem = new _Semaphore(4)
 
 // Run the synchronous nativeImage decode → resize → JPEG encode in the next
 // iteration of the event loop so that IPC and other async work can interleave
@@ -3622,6 +3474,13 @@ function _nativeImageToJpeg(buf) {
 }
 
 function registerNasStreamProtocol() {
+  const serveNasStream = createNasStreamServer({
+    poolGet: _poolGet,
+    poolTouch: _poolTouch,
+    thumbsDir: thumbsBaseDir(),
+    toThumbnailJpeg: _nativeImageToJpeg,
+    log,
+  })
   // Privilege must be declared before app.whenReady() — done in the
   // protocol.registerSchemesAsPrivileged call below at module level.
   protocol.handle('nas-stream', async (request) => {
@@ -3630,230 +3489,6 @@ function registerNasStreamProtocol() {
   })
 }
 
-async function serveNasStream(request) {
-  try {
-    const url = new URL(request.url)
-    // hostname is the connectionId; pathname is the remote file path
-    const connId     = url.hostname
-    const remotePath = decodeURIComponent(url.pathname)
-
-    if (!connId || !validateRemotePath(remotePath)) {
-      return new Response('Bad Request', { status: 400 })
-    }
-
-    // Renderer cancelled (e.g. the row scrolled out of the virtualized grid).
-    // Bail before doing any SFTP work so we don't waste a thumbnail slot.
-    if (request.signal?.aborted) return new Response(null, { status: 499 })
-
-    const sftp = await _poolGet(connId)
-    if (!sftp) {
-      return new Response('Connection not found or unavailable', { status: 404 })
-    }
-    _poolTouch(connId)
-
-    const mime        = mimeForPath(remotePath)
-    const rangeHeader = request.headers.get('range')
-    const isThumb     = url.searchParams.get('thumb') === '1'
-    const requestedModified = parseRequestedModified(url)
-    const CACHE       = 'private, max-age=300'
-
-    // Range request — stat first to validate bounds and build Content-Range
-    if (rangeHeader) {
-      const attrs = await new Promise((res, rej) =>
-        sftp.stat(remotePath, (err, a) => err ? rej(err) : res(a))
-      ).catch(() => null)
-
-      if (!attrs) return new Response('File not found', { status: 404 })
-
-      const fileSize = attrs.size ?? 0
-      const range    = parseRange(rangeHeader, fileSize)
-      if (!range) {
-        return new Response('Range Not Satisfiable', {
-          status: 416,
-          headers: { 'Content-Range': `bytes */${fileSize}` },
-        })
-      }
-      const { start, end } = range
-      const chunkSize = end - start + 1
-
-      const stream = sftp.createReadStream(remotePath, { start, end })
-      const body   = nodeStreamToReadable(stream)
-
-      return new Response(body, {
-        status: 206,
-        headers: {
-          'Content-Type':   mime,
-          'Content-Length': String(chunkSize),
-          'Content-Range':  `bytes ${start}-${end}/${fileSize}`,
-          'Accept-Ranges':  'bytes',
-          'Cache-Control':  CACHE,
-        },
-      })
-    }
-
-    // No Range + image thumbnail — serve from disk cache (resize on first hit)
-    if (mime.startsWith('image/') && isThumb) {
-      const cachePath = thumbCachePath(connId, remotePath)
-
-      // Cache hit — serve without touching SFTP, but only when the cache's
-      // stamped mtime proves it still matches the requested modified time.
-      // Any uncertainty (unreadable stat, no v= on the request) falls
-      // through to regeneration rather than risking stale bytes.
-      const freshness = await statCacheForFreshness(cachePath)
-      if (decideCacheAction({ ...freshness, requestedModified }) === 'serve') {
-        const cached = await readFileAsync(cachePath).catch(() => null)
-        if (cached) {
-          return new Response(cached, {
-            status: 200,
-            headers: {
-              'Content-Type':  'image/jpeg',
-              'Cache-Control': CACHE,
-            },
-          })
-        }
-      }
-
-      // Cache miss — limit to 4 concurrent SFTP thumbnail downloads so the
-      // SSH connection isn't overwhelmed by large folders.
-      await _thumbSem.acquire()
-      let buf
-      try {
-        // If the request was cancelled while queued (fast scroll), skip the
-        // download so the freed slot goes to a thumbnail that's still on screen.
-        if (request.signal?.aborted) return new Response(null, { status: 499 })
-
-        const stream = sftp.createReadStream(remotePath)
-        const chunks = []
-        await new Promise((resolve, reject) => {
-          const onAbort = () => { stream.destroy(); reject(new Error('aborted')) }
-          request.signal?.addEventListener('abort', onAbort, { once: true })
-          const cleanup = () => request.signal?.removeEventListener('abort', onAbort)
-          stream.on('data',  (chunk) => chunks.push(chunk))
-          stream.on('end',   () => { cleanup(); resolve() })
-          stream.on('error', (e) => { cleanup(); reject(e) })
-        })
-        buf = Buffer.concat(chunks)
-      } finally {
-        _thumbSem.release()
-      }
-
-      // Save full-res copy so QuickLook can serve it without re-fetching
-      const fcp     = fullCachePath(connId, remotePath)
-      const fullDir = join(app.getPath('userData'), 'thumbs', connId, 'full')
-      await mkdirAsync(fullDir, { recursive: true })
-      await writeFileAsync(fcp, buf).catch(() => {})
-      if (requestedModified !== null) {
-        try { stampCacheMtime(fcp, requestedModified) } catch { /* best effort */ }
-      }
-
-      // nativeImage decode + resize runs in the next event-loop tick so IPC
-      // and other work can interleave between thumbnail processing steps.
-      const jpegBuf = await _nativeImageToJpeg(buf)
-      if (!jpegBuf) {
-        // nativeImage could not rasterize this format (e.g. webp/svg) — serve
-        // the original bytes as-is; the renderer's <img> handles them natively.
-        log('info', `[thumb] nativeImage could not rasterize ${mime}, serving original — ${remotePath}`)
-        return new Response(buf, {
-          status: 200,
-          headers: {
-            'Content-Type':  mime,
-            'Cache-Control': CACHE,
-          },
-        })
-      }
-
-      const cacheDir = join(app.getPath('userData'), 'thumbs', connId)
-      await mkdirAsync(cacheDir, { recursive: true })
-      await writeFileAsync(cachePath, jpegBuf).catch(() => {})
-      if (requestedModified !== null) {
-        try { stampCacheMtime(cachePath, requestedModified) } catch { /* best effort */ }
-      }
-
-      return new Response(jpegBuf, {
-        status: 200,
-        headers: {
-          'Content-Type':  'image/jpeg',
-          'Cache-Control': CACHE,
-        },
-      })
-    }
-
-    // No Range + full file (full-res image or non-image)
-    // Check the full-res disk cache first; on a miss, buffer from SFTP,
-    // persist both the full-res copy and (if absent) the thumbnail, then serve.
-    // If the request URL has ?bust=..., invalidate the disk cache so we read
-    // fresh bytes (used after overwrite-saves like the crop feature).
-    const bustRequest = url.searchParams.has('bust')
-    const fcp    = fullCachePath(connId, remotePath)
-    if (bustRequest) {
-      await unlinkAsync(fcp).catch(() => {})
-    }
-    // Same freshness decision as the thumbnail branch above — bust already
-    // unlinked the cache, so statting it here reports cacheExists: false
-    // and decideCacheAction regenerates without needing a separate check.
-    const fullFreshness = await statCacheForFreshness(fcp)
-    if (decideCacheAction({ ...fullFreshness, requestedModified }) === 'serve') {
-      const cached = await readFileAsync(fcp).catch(() => null)
-      if (cached) {
-        return new Response(cached, {
-          status: 200,
-          headers: {
-            'Content-Type':   mime,
-            'Content-Length': String(cached.length),
-            'Accept-Ranges':  'bytes',
-            'Cache-Control':  CACHE,
-          },
-        })
-      }
-    }
-
-    const readStream = sftp.createReadStream(remotePath)
-    const body = nodeStreamToReadableWithCache(readStream, async (buf) => {
-      try {
-        const fullDir = join(app.getPath('userData'), 'thumbs', connId, 'full')
-        await mkdirAsync(fullDir, { recursive: true })
-        await writeFileAsync(fcp, buf).catch(() => {})
-        if (requestedModified !== null) {
-          try { stampCacheMtime(fcp, requestedModified) } catch { /* best effort */ }
-        }
-
-        // Populate thumbnail cache if this is an image and the thumb is missing
-        if (mime.startsWith('image/')) {
-          const tcp = thumbCachePath(connId, remotePath)
-          const hasThumb = await accessAsync(tcp).then(() => true).catch(() => false)
-          if (!hasThumb) {
-            const img = nativeImage.createFromBuffer(buf)
-            if (!img.isEmpty()) {
-              const thumbDir = join(app.getPath('userData'), 'thumbs', connId)
-              await mkdirAsync(thumbDir, { recursive: true })
-              await writeFileAsync(tcp, img.resize({ width: 240 }).toJPEG(80)).catch(() => {})
-              if (requestedModified !== null) {
-                try { stampCacheMtime(tcp, requestedModified) } catch { /* best effort */ }
-              }
-            }
-          }
-        }
-      } catch { /* cache write failure is non-fatal */ }
-    })
-
-    return new Response(body, {
-      status: 200,
-      headers: {
-        'Content-Type':  mime,
-        'Accept-Ranges': 'bytes',
-        'Cache-Control': CACHE,
-      },
-    })
-  } catch (err) {
-    // Cancelled requests (scrolled-past thumbnails) are expected — not errors.
-    if (request.signal?.aborted || err?.message === 'aborted') {
-      return new Response(null, { status: 499 })
-    }
-    const url2 = new URL(request.url)
-    log('error', `nas-stream error [${url2.hostname}] ${decodeURIComponent(url2.pathname)} — ${err.message}`)
-    return new Response('Internal Server Error', { status: 500 })
-  }
-}
 
 // ---------------------------------------------------------------------------
 // App lifecycle
