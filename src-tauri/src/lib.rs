@@ -6,7 +6,9 @@ pub mod remote;
 pub mod shell;
 pub mod watcher;
 
-use tauri::{Manager, RunEvent};
+use std::sync::Arc;
+
+use tauri::{Emitter, Manager, RunEvent};
 
 use desktop::logger::LogLevel;
 use desktop::tray::{second_instance_effects, starts_hidden, START_HIDDEN_ARG};
@@ -59,6 +61,11 @@ pub fn run() {
         browse::local_stat,
         browse::local_clear_folder,
         browse::ssh_forget_host_key,
+        commands::watcher_start,
+        commands::watcher_stop,
+        commands::watcher_list,
+        commands::watcher_pause_all,
+        commands::watcher_resume_all,
     ];
 
     let app = tauri::Builder::default()
@@ -133,6 +140,8 @@ pub fn run() {
             shell::carry_over_autostart_once(&handle);
             shell::whats_new_on_launch(&handle, start_hidden);
             shell::start_activity_flusher(&handle);
+            app.manage(watch_service(&handle));
+            commands::launch_watchers(&handle);
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -140,8 +149,38 @@ pub fn run() {
 
     app.run(|handle, event| {
         if let RunEvent::Exit = event {
+            if let Some(service) = handle.try_state::<watcher::service::WatchService>() {
+                service.shutdown();
+            }
             shell::flush_activity(handle);
             shell::log(handle, LogLevel::Info, "WinRaid quit");
         }
     });
+}
+
+/// The folder watcher, logging through the desktop logger and handing
+/// detected files to the pending-engine sink until the transfer engine takes
+/// them.
+fn watch_service(handle: &tauri::AppHandle) -> watcher::service::WatchService {
+    use watcher::service::{LogFn, PendingEngineSink, ServiceDeps, WatchService};
+
+    let log_handle = handle.clone();
+    let log: LogFn = Arc::new(move |level, message| shell::log(&log_handle, level, message));
+    let status_handle = handle.clone();
+    let config_handle = handle.clone();
+    WatchService::spawn(ServiceDeps {
+        log: log.clone(),
+        emit_status: Arc::new(move |payload| {
+            let _ = status_handle.emit("watcher:status", payload);
+        }),
+        connection: Arc::new(move |id| {
+            let connections = config_handle.state::<commands::ConfigStore>().get("connections")?;
+            connections
+                .as_array()?
+                .iter()
+                .find(|record| record.get("id").and_then(serde_json::Value::as_str) == Some(id))
+                .cloned()
+        }),
+        sink: Box::new(PendingEngineSink::new(log)),
+    })
 }

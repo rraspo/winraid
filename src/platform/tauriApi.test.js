@@ -116,7 +116,6 @@ describe('not-ported errors', () => {
     const invoke = vi.fn().mockImplementation((command) => Promise.reject(notPorted(command)))
     const { api, onNotPorted } = makeApi({ invoke })
     vi.spyOn(console, 'warn').mockImplementation(() => {})
-    await expect(api.watcher.list()).resolves.toEqual({})
     await expect(api.queue.stats()).resolves.toEqual({ lifetimeCompleted: 0 })
     await expect(api.queue.list()).resolves.toEqual([])
     expect(onNotPorted).not.toHaveBeenCalled()

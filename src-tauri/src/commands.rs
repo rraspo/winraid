@@ -1,9 +1,12 @@
-use std::path::Path;
+use std::collections::HashSet;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::Serialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
 use crate::browse::BrowseState;
 use crate::config::{Config, ConfigError, ElectronPaths, OsCrypt};
@@ -15,6 +18,11 @@ use crate::desktop::system::{fetchable_url, normalize_system_accent};
 use crate::desktop::tray::{tray_command_effects, TrayCommand};
 use crate::shell::{self, ActivityState, LogState, OkReply};
 use crate::remote::clipboard::{should_clear_clipboard_for_connections_change, ClipboardStore};
+use crate::watcher::service::WatchService;
+use crate::watcher::{
+    describe_blocked_watcher, plan_launch_watchers, watchable_connections, with_watch_intent, BlockReason,
+    BlockedWatcher, WatchConnection, Watchable,
+};
 
 /// Command names with a real implementation. Anything else the renderer
 /// invokes is answered with `not_ported`.
@@ -65,6 +73,11 @@ pub const PORTED: &[&str] = &[
     "local_stat",
     "local_clear_folder",
     "ssh_forget_host_key",
+    "watcher_start",
+    "watcher_stop",
+    "watcher_list",
+    "watcher_pause_all",
+    "watcher_resume_all",
 ];
 
 #[derive(Debug, Serialize)]
@@ -446,10 +459,181 @@ pub fn url_fetch(args: Vec<Value>) -> Result<Value, CommandError> {
     url_fetch_reply(&args)
 }
 
+// ---------------------------------------------------------------------------
+// Watcher
+// ---------------------------------------------------------------------------
+
+/// The raw connection records, as `getConfig().connections` (empty when the
+/// config could not be loaded).
+fn config_connections(store: &ConfigStore) -> Vec<Value> {
+    store.get("connections").and_then(|value| value.as_array().cloned()).unwrap_or_default()
+}
+
+/// `stoppedWatchers`; `None` when absent or not a list.
+fn stopped_watchers(store: &ConfigStore) -> Option<Vec<String>> {
+    store.get("stoppedWatchers").and_then(|value| {
+        value.as_array().map(|ids| ids.iter().filter_map(|id| id.as_str().map(str::to_string)).collect())
+    })
+}
+
+fn save_stopped_watchers(app: &AppHandle, store: &ConfigStore, ids: Vec<String>) {
+    if let Err(reason) = store.set_backend("stoppedWatchers", json!(ids)) {
+        shell::log(app, LogLevel::Warn, &format!("The watcher start/stop choice could not be saved: {reason}"));
+    }
+}
+
+/// `existsSync(folder) && statSync(folder).isDirectory()`.
+fn folder_is_dir(folder: &Path) -> io::Result<bool> {
+    Ok(fs::metadata(folder)?.is_dir())
+}
+
+fn watch_connections(records: &[Value]) -> Vec<WatchConnection> {
+    records.iter().filter_map(WatchConnection::from_record).collect()
+}
+
+/// The connection id argument of `watcher:start` / `watcher:stop`, or the
+/// Electron handlers' reply for an invalid one.
+fn connection_id_arg(args: &[Value]) -> Result<String, Value> {
+    match args.first().and_then(Value::as_str) {
+        Some(id) if !id.trim().is_empty() => Ok(id.to_string()),
+        _ => Err(json!({ "ok": false, "error": "Invalid connectionId" })),
+    }
+}
+
+/// The checks `watcher:start` makes before starting, with the Electron
+/// handler's reply for each failure.
+pub fn watcher_start_request(connections: &[Value], args: &[Value]) -> Result<(String, PathBuf), Value> {
+    let id = connection_id_arg(args)?;
+    let Some(connection) = connections.iter().find(|record| record.get("id").and_then(Value::as_str) == Some(id.as_str()))
+    else {
+        return Err(json!({ "ok": false, "error": "connection not found" }));
+    };
+    let folder = match connection.get("localFolder").and_then(Value::as_str) {
+        Some(folder) if !folder.is_empty() => PathBuf::from(folder),
+        _ => return Err(json!({ "ok": false, "error": "no local folder configured" })),
+    };
+    match folder_is_dir(&folder) {
+        Ok(true) => Ok((id, folder)),
+        _ => Err(json!({ "ok": false, "error": "local folder does not exist or is not a directory" })),
+    }
+}
+
+/// One `blocked` entry of the `watcher:resume-all` reply:
+/// `{ id, name, reason }`, with `name` left out when the connection has none.
+pub fn blocked_json(entry: &BlockedWatcher, connections: &[Value]) -> Value {
+    let reason = match entry.reason {
+        BlockReason::NoFolder => "no-folder",
+        BlockReason::FolderMissing => "folder-missing",
+    };
+    let mut reply = serde_json::Map::new();
+    reply.insert("id".to_string(), json!(entry.id));
+    let name = connections
+        .iter()
+        .find(|record| record.get("id").and_then(Value::as_str) == Some(entry.id.as_str()))
+        .and_then(|record| record.get("name"));
+    if let Some(name) = name {
+        reply.insert("name".to_string(), name.clone());
+    }
+    reply.insert("reason".to_string(), json!(reason));
+    Value::Object(reply)
+}
+
+fn start_watcher(service: &WatchService, connection: &WatchConnection) {
+    if let Some(folder) = &connection.local_folder {
+        // A failure is logged and listed in the error state by the service.
+        let _ = service.start(&connection.id, Path::new(folder));
+    }
+}
+
+/// Starts the watchers at launch, as `electron/main.js` does when the app is
+/// ready: every connection with a present folder that the user did not stop.
+pub fn launch_watchers(app: &AppHandle) {
+    let store = app.state::<ConfigStore>();
+    let service = app.state::<WatchService>();
+    let records = config_connections(&store);
+    let stopped = stopped_watchers(&store);
+    let plan = plan_launch_watchers(&watch_connections(&records), stopped.as_deref(), folder_is_dir);
+    for connection in &plan.startable {
+        start_watcher(&service, connection);
+    }
+    for entry in &plan.blocked {
+        shell::log(app, LogLevel::Warn, &describe_blocked_watcher(entry));
+    }
+    let _ = app.emit("watcher:status", service.states_json());
+}
+
+#[tauri::command]
+pub fn watcher_start(
+    app: AppHandle,
+    args: Vec<Value>,
+    store: State<'_, ConfigStore>,
+    service: State<'_, WatchService>,
+) -> Value {
+    let (id, folder) = match watcher_start_request(&config_connections(&store), &args) {
+        Ok(request) => request,
+        Err(reply) => return reply,
+    };
+    let _ = service.start(&id, &folder);
+    save_stopped_watchers(&app, &store, with_watch_intent(stopped_watchers(&store).as_deref(), &id, true));
+    json!({ "ok": true })
+}
+
+#[tauri::command]
+pub fn watcher_stop(
+    app: AppHandle,
+    args: Vec<Value>,
+    store: State<'_, ConfigStore>,
+    service: State<'_, WatchService>,
+) -> Value {
+    let id = match connection_id_arg(&args) {
+        Ok(id) => id,
+        Err(reply) => return reply,
+    };
+    service.stop(&id);
+    save_stopped_watchers(&app, &store, with_watch_intent(stopped_watchers(&store).as_deref(), &id, false));
+    json!({ "ok": true })
+}
+
+#[tauri::command]
+pub fn watcher_list(service: State<'_, WatchService>) -> Value {
+    service.states_json()
+}
+
+/// Stops every watcher. The Electron handler also stops the transfer
+/// engine, which this build does not have yet.
+#[tauri::command]
+pub fn watcher_pause_all(service: State<'_, WatchService>) -> Value {
+    service.stop_all();
+    json!({ "ok": true })
+}
+
+/// Starts every connection that can be watched (not only the ones running
+/// before) and clears their stopped intent; the rest come back with a reason.
+#[tauri::command]
+pub fn watcher_resume_all(app: AppHandle, store: State<'_, ConfigStore>, service: State<'_, WatchService>) -> Value {
+    let records = config_connections(&store);
+    let Watchable { startable, blocked } = watchable_connections(&watch_connections(&records), folder_is_dir);
+    for connection in &startable {
+        start_watcher(&service, connection);
+    }
+    for entry in &blocked {
+        shell::log(&app, LogLevel::Warn, &describe_blocked_watcher(entry));
+    }
+    let started: HashSet<&str> = startable.iter().map(|connection| connection.id.as_str()).collect();
+    let still_stopped =
+        stopped_watchers(&store).unwrap_or_default().into_iter().filter(|id| !started.contains(id.as_str())).collect();
+    save_stopped_watchers(&app, &store, still_stopped);
+    let _ = app.emit("watcher:status", service.states_json());
+    json!({
+        "ok": true,
+        "started": startable.iter().map(|connection| connection.id.clone()).collect::<Vec<_>>(),
+        "blocked": blocked.iter().map(|entry| blocked_json(entry, &records)).collect::<Vec<_>>(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
     fn config_file(dir: &Path, content: &str) -> std::path::PathBuf {
         let folder = dir.join("WinRaid");
@@ -690,5 +874,62 @@ mod tests {
         let all = store.with(|config| config_get_reply(config, &[])).unwrap();
         assert_eq!(all, crate::config::defaults());
         assert!(!dir.path().join("WinRaid").exists());
+    }
+
+    #[test]
+    fn the_watcher_commands_are_ported() {
+        for command in ["watcher_start", "watcher_stop", "watcher_list", "watcher_pause_all", "watcher_resume_all"] {
+            assert!(PORTED.contains(&command), "{command}");
+        }
+    }
+
+    #[test]
+    fn watcher_start_answers_like_the_electron_handler() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_string_lossy().into_owned();
+        let missing = dir.path().join("gone").to_string_lossy().into_owned();
+        let file = dir.path().join("a.txt");
+        fs::write(&file, b"x").unwrap();
+        let connections = vec![
+            json!({ "id": "c1", "localFolder": folder }),
+            json!({ "id": "c2" }),
+            json!({ "id": "c3", "localFolder": missing }),
+            json!({ "id": "c4", "localFolder": file.to_string_lossy() }),
+        ];
+        let invalid = json!({ "ok": false, "error": "Invalid connectionId" });
+        assert_eq!(watcher_start_request(&connections, &[]).unwrap_err(), invalid);
+        assert_eq!(watcher_start_request(&connections, &[json!("  ")]).unwrap_err(), invalid);
+        assert_eq!(watcher_start_request(&connections, &[json!(7)]).unwrap_err(), invalid);
+        assert_eq!(
+            watcher_start_request(&connections, &[json!("nope")]).unwrap_err(),
+            json!({ "ok": false, "error": "connection not found" })
+        );
+        assert_eq!(
+            watcher_start_request(&connections, &[json!("c2")]).unwrap_err(),
+            json!({ "ok": false, "error": "no local folder configured" })
+        );
+        let not_a_dir = json!({ "ok": false, "error": "local folder does not exist or is not a directory" });
+        assert_eq!(watcher_start_request(&connections, &[json!("c3")]).unwrap_err(), not_a_dir);
+        assert_eq!(watcher_start_request(&connections, &[json!("c4")]).unwrap_err(), not_a_dir);
+        assert_eq!(watcher_start_request(&connections, &[json!("c1")]).unwrap(), ("c1".to_string(), dir.path().to_path_buf()));
+    }
+
+    #[test]
+    fn a_blocked_entry_carries_the_electron_reason_and_the_name_only_when_set() {
+        let records = vec![json!({ "id": "c1", "name": "Atlas" }), json!({ "id": "c2" })];
+        let named = BlockedWatcher { id: "c1".to_string(), name: "Atlas".to_string(), reason: BlockReason::NoFolder };
+        let unnamed = BlockedWatcher { id: "c2".to_string(), name: String::new(), reason: BlockReason::FolderMissing };
+        assert_eq!(blocked_json(&named, &records), json!({ "id": "c1", "name": "Atlas", "reason": "no-folder" }));
+        assert_eq!(blocked_json(&unnamed, &records), json!({ "id": "c2", "reason": "folder-missing" }));
+    }
+
+    #[test]
+    fn stopped_watchers_round_trip_through_the_backend_setter() {
+        let (_dir, path, store) = store_with(ONE_CONNECTION);
+        assert_eq!(stopped_watchers(&store), Some(vec![]));
+        store.set_backend("stoppedWatchers", json!(with_watch_intent(Some(&[]), "c1", false))).unwrap();
+        assert_eq!(stopped_watchers(&store), Some(vec!["c1".to_string()]));
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["stoppedWatchers"], json!(["c1"]));
     }
 }
