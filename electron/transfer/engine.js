@@ -152,6 +152,20 @@ export function createTransferEngine({ queue, getConnection, getConcurrency = ()
     return backoff.get(connectionId)
   }
 
+  // What finished since the engine was last idle, for one desktop
+  // notification per batch instead of a toast per file: a 1,000-file folder
+  // must not raise 1,000 toasts. A batch of one reads as it always has.
+  const outcome = { completed: [], failed: [] }
+  function notifyOutcome() {
+    const { completed, failed } = outcome
+    if (completed.length === 1) notify('Transfer complete', completed[0])
+    else if (completed.length > 1) notify('Transfer complete', `${completed.length} files transferred`)
+    if (failed.length === 1) notify('Transfer failed', failed[0])
+    else if (failed.length > 1) notify('Transfer failed', `${failed.length} files failed`)
+    outcome.completed = []
+    outcome.failed = []
+  }
+
   // SSH connections kept open between jobs, one per configured connection,
   // shared by that connection's running jobs. Closed after 30 s without a job
   // (checked on every poll), on stop(), and on interrupt().
@@ -268,14 +282,18 @@ export function createTransferEngine({ queue, getConnection, getConcurrency = ()
   }
 
   // Fills every free slot with the oldest job that may start now.
+  // Once nothing is running and nothing more can start, the batch is over and
+  // its notification goes out.
   function drain() {
-    if (!timer || paused) return
-    const now = Date.now()
-    while (running.size < transferConcurrency(getConcurrency())) {
-      const job = queue.getNextPending((candidate) => mayStart(candidate, now))
-      if (!job) return
-      run(job)
+    if (timer && !paused) {
+      const now = Date.now()
+      while (running.size < transferConcurrency(getConcurrency())) {
+        const job = queue.getNextPending((candidate) => mayStart(candidate, now))
+        if (!job) break
+        run(job)
+      }
     }
+    if (running.size === 0) notifyOutcome()
   }
 
   // A job waits while its connection backs off, or while a running job may
@@ -349,7 +367,7 @@ export function createTransferEngine({ queue, getConnection, getConcurrency = ()
       if (result?.conflict) {
         const conflictMsg = 'Already exists on remote — local file kept'
         markError(job, conflictMsg, undefined, 'conflict')
-        notify('Transfer failed', `${job.filename}: ${conflictMsg}`)
+        outcome.failed.push(`${job.filename}: ${conflictMsg}`)
         log('warn', `Duplicate name on remote (not uploaded): ${job.filename} [${conn.name ?? job.connectionId?.slice(0, 8)}]`)
         activity({ type: 'upload', level: 'error', connectionId: job.connectionId, title: failureTitle('upload'), detail: conflictMsg, nav: null })
         return
@@ -373,7 +391,7 @@ export function createTransferEngine({ queue, getConnection, getConcurrency = ()
       if (result?.skipped) {
         log('info', `Skipped (already on remote): ${job.filename}`)
       } else {
-        notify('Transfer complete', landedName)
+        outcome.completed.push(landedName)
         log('info', `Done: ${job.filename}${landedName !== job.filename ? ` (as ${landedName})` : ''}`)
         const { title, detail, nav } = describeActivity('upload', { name: landedName, destDir: uploadDestDir(conn, job) })
         activity({ type: 'upload', level: 'info', connectionId: job.connectionId, title, detail, nav })
@@ -434,7 +452,7 @@ export function createTransferEngine({ queue, getConnection, getConcurrency = ()
       // Jobs that were running beside one whose login was rejected fail on the
       // same rejection; that job's notification already spoke for them.
       if (friendly === AUTH_FAILED && slot.loginReported) return
-      notify('Transfer failed', `${job.filename}: ${friendly}`)
+      outcome.failed.push(`${job.filename}: ${friendly}`)
       activity({ type: 'upload', level: 'error', connectionId: job.connectionId, title: failureTitle('upload'), detail: friendly, nav: null })
       if (friendly === AUTH_FAILED) failPendingAfterRejectedLogin(job, connName, errorAt)
     }
