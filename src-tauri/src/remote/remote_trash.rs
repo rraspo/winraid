@@ -231,7 +231,7 @@ pub async fn list_trash<S: RemoteSession>(session: &S, root: &str) -> Result<Vec
         };
         entries.push(entry);
     }
-    entries.sort_by(|left, right| right.deleted_at.unwrap_or(0).cmp(&left.deleted_at.unwrap_or(0)));
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.deleted_at.unwrap_or(0)));
     Ok(entries)
 }
 
