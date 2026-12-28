@@ -107,7 +107,8 @@
 //       new one.
 //   R23 A connection that errors or that the server closes is never reused:
 //       the job it was carrying is requeued (R15) and the retry opens a fresh
-//       connection. A connection closed while idle is replaced on the next job
+//       connection, even when the close reaches no pending request (an SFTP
+//       reply that never comes must not hang the queue). A connection closed while idle is replaced on the next job
 //       without failing or requeueing it.
 //   R24 An authentication failure makes one connection attempt and fails every
 //       PENDING job of that configured connection with "Authentication
@@ -1162,6 +1163,24 @@ describe('the SSH connection', () => {
     expect(engine.eventsOf('failed')).toHaveLength(0)
     expect(engine.nas.connects).toHaveLength(2)
     expect(engine.nas.file(`${REMOTE}/b.mkv`).size).toBe(1000)
+  })
+
+  it('requeues a job whose connection closed under it without any error reaching the upload', async () => {
+    const engine = await boot()
+    engine.nas.holdNext() // the server went away mid-request: this reply never comes
+    const ids = ['a', 'b'].map((name) => engine.enqueue(engine.localFile(`${name}.mkv`), { relPath: `${name}.mkv` }))
+    engine.start()
+    await engine.until(() => engine.eventsOf('started').length === 1)
+
+    const droppedAt = Date.now()
+    engine.nas.dropAll()
+    await engine.until(() => engine.eventsOf('requeued').length === 1, { polls: 4 })
+    expect(Date.now() - droppedAt).toBeLessThanOrEqual(2 * POLL)
+    await engine.drain({ polls: 60 })
+
+    expect(ids.map((id) => engine.job(id).status)).toEqual(['DONE', 'DONE'])
+    expect(engine.eventsOf('failed')).toHaveLength(0)
+    expect(engine.nas.connects).toHaveLength(2)
   })
 
   it('never reuses a connection after an upload on it failed with a network error', async () => {
