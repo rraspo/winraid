@@ -3330,7 +3330,10 @@ function mimeForPath(filePath) {
   return MIME_BY_EXT[ext] ?? 'application/octet-stream'
 }
 
-// SFTP connection pool — reuses live connections for all remote operations.
+// SFTP connection pool — reuses live connections for browsing and remote file
+// operations. Uploads do not use it: the transfer engine keeps its own pool
+// (transfer/connection-pool.js) so a long upload never holds the session a
+// directory listing needs.
 // Entry shape: { client: Client, sftp: SFTPWrapper, timer: NodeJS.Timeout }
 const _sftpPool = new Map()
 const _sftpPoolPending = new Map()  // concurrency guard: connId → Promise
@@ -4020,6 +4023,7 @@ app.on('second-instance', () => {
 
 app.on('before-quit', () => {
   flushActivity()
+  transferEngine.stop() // also closes the engine's SSH connections
   for (const entry of _sftpPool.values()) {
     clearTimeout(entry.timer)
     try { entry.client.end() } catch { /* best effort */ }

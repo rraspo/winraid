@@ -1,6 +1,7 @@
 import { shouldPruneEmptyDirs, deletesLocalAfterUpload } from '../folder-mode.js'
 import { describeActivity, failureTitle } from '../activity-format.js'
 import { deleteLocalFile } from '../local-delete.js'
+import { createConnectionPool } from './connection-pool.js'
 
 // Remote directory a job's file lands in (for the upload activity's nav target).
 // Same base the backends write to: a drag-and-drop job lands under the folder
@@ -38,13 +39,15 @@ export function isNetworkError(err) {
   return NETWORK_MESSAGES.some((fragment) => message.includes(fragment))
 }
 
+const AUTH_FAILED = 'Authentication failed'
+
 function friendlyError(err) {
   const msg = err.message ?? String(err)
   if (err.code === 'ENOENT' || msg.startsWith('ENOENT')) return 'Source file not found'
   if (msg === 'No such file') return 'Remote path not found'
   if (err.code === 'ECONNREFUSED' || msg.includes('ECONNREFUSED')) return 'Connection refused'
   if (err.code === 'ETIMEDOUT' || msg.includes('timed out') || msg.includes('ETIMEDOUT')) return 'Connection timed out'
-  if (msg.toLowerCase().includes('authentication failed') || msg.includes('All configured authentication methods failed')) return 'Authentication failed'
+  if (msg.toLowerCase().includes('authentication failed') || msg.includes('All configured authentication methods failed')) return AUTH_FAILED
   if (msg.includes('Permission denied')) return 'Permission denied'
   return msg.length > 60 ? msg.slice(0, 57) + '\u2026' : msg
 }
@@ -79,7 +82,8 @@ async function removeEmptyDirs(watchRoot, filePath, log) {
  * @param {object}   deps
  * @param {object}   deps.queue          queue store: getNextPending, updateJob, listJobs, removeJob, STATUS
  * @param {Function} deps.getConnection  (connectionId) => connection config | null
- * @param {Function} deps.createBackend  async (connection) => { transfer(job, onProgress, options) }
+ * @param {Function} deps.createBackend  async (connection, { connections }) => { transfer(job, onProgress, options) }
+ *                                       connections: the engine's own connection pool (connection-pool.js)
  * @param {Function} deps.notify         (title, body) desktop notification
  * @param {Function} deps.activity       (entry) pushes an activity-feed entry
  * @param {Function} deps.log            (level, message)
@@ -105,8 +109,14 @@ export function createTransferEngine({ queue, getConnection, createBackend, noti
   let isProcessing    = false  // mutex — prevents overlapping transfers
   let paused          = false  // when true, tick skips dequeuing (in-flight job still finishes)
   let inFlight        = null   // AbortController of the transfer running now
+  let inFlightJobId   = null   // the job that transfer belongs to
   let retryAt         = 0      // no dequeuing before this time, after a network failure
   let networkFailures = 0      // consecutive network failures, for the backoff
+
+  // SSH connections kept open between jobs, one per configured connection.
+  // Closed after 30 s without a job (checked on every poll), on stop(), and on
+  // interrupt().
+  const connections = createConnectionPool()
 
   function emit(event, payload) {
     for (const listener of [...(listeners.get(event) ?? [])]) listener(payload)
@@ -125,12 +135,17 @@ export function createTransferEngine({ queue, getConnection, createBackend, noti
     log('info', 'Transfer worker started.')
   }
 
-  /** Stops the poll loop (app quit / watcher stop). A transfer already running finishes. */
+  /**
+   * Stops the poll loop (app quit / watcher stop) and closes the engine's
+   * connections. A transfer already running finishes; its connection closes
+   * when it does.
+   */
   function stop() {
     if (timer) {
       clearInterval(timer)
       timer = null
     }
+    connections.closeAll()
     log('info', 'Transfer worker stopped.')
   }
 
@@ -155,6 +170,10 @@ export function createTransferEngine({ queue, getConnection, createBackend, noti
   function interrupt(reason) {
     retryAt = 0
     networkFailures = 0
+    // Idle connections opened before the sleep are as dead as the one in
+    // flight; handing one to the next job would stall it until keepalives
+    // give up. They are reopened on demand.
+    connections.closeAll()
     if (!inFlight) return
     log('warn', `Interrupting the transfer in flight: ${reason}`)
     inFlight.abort()
@@ -162,8 +181,8 @@ export function createTransferEngine({ queue, getConnection, createBackend, noti
 
   /**
    * The user cancelling a queue row. A pending job leaves the queue; a running
-   * one is marked cancelled (the bytes already sent stay on the remote, the
-   * local source is kept) and its transfer is not aborted.
+   * one is marked cancelled and its transfer aborted (the bytes already sent
+   * stay on the remote, the local source is kept).
    */
   function cancel(jobId) {
     const job = queue.listJobs().find((candidate) => candidate.id === jobId)
@@ -176,11 +195,17 @@ export function createTransferEngine({ queue, getConnection, createBackend, noti
     } else if (job.status === STATUS.TRANSFERRING) {
       queue.updateJob(jobId, { status: STATUS.ERROR, errorMsg: 'Cancelled' })
       emit('cancelled', { jobId, job: { ...job, status: STATUS.ERROR, errorMsg: 'Cancelled' } })
+      if (inFlightJobId === jobId) {
+        log('info', `Aborting the cancelled transfer of ${job.filename}`)
+        inFlight.abort()
+      }
     }
     return { ok: true }
   }
 
   async function tick() {
+    const closed = connections.closeIdle()
+    if (closed > 0) log('info', `Closed ${closed} idle transfer connection(s).`)
     if (isProcessing) return
     if (paused) return
     if (Date.now() < retryAt) return
@@ -213,13 +238,14 @@ export function createTransferEngine({ queue, getConnection, createBackend, noti
 
     let backend
     try {
-      backend = await createBackend(conn)
+      backend = await createBackend(conn, { connections })
     } catch (err) {
       markError(job, `Backend init failed: ${err.message}`)
       return
     }
 
     inFlight = new AbortController()
+    inFlightJobId = job.id
     try {
       const result = await backend.transfer(job, makeProgressHandler(job), {
         signal: inFlight.signal,
@@ -268,10 +294,15 @@ export function createTransferEngine({ queue, getConnection, createBackend, noti
 
       // Delete the local source file when the connection is a delete-local flow
       // (move operation, or mirror_clean's copy-then-clean-local).
-      // A skipped transfer moved nothing this run, so it must never delete the
-      // source — the remote copy was not written by us and may be a stale stub.
+      // A skip moved nothing this run, so it normally keeps the source: the
+      // remote copy may be someone else's, or a stale stub. The exception is a
+      // move resuming its own upload (targetRelPath set): the same-size remote
+      // copy is the one this job finished before the app went down, so the
+      // move is completed. mirror_clean only cleans up after a transfer it
+      // made, so it keeps a skipped source either way.
       // NOTE: mirror_clean NEVER touches remote files — it only cleans the local side.
-      const shouldDeleteLocal = !result?.skipped && deletesLocalAfterUpload(conn)
+      const finishesResumedMove = !!result?.skipped && job.targetRelPath != null && conn.operation === 'move'
+      const shouldDeleteLocal = deletesLocalAfterUpload(conn) && (!result?.skipped || finishesResumedMove)
       if (shouldDeleteLocal) {
         const deleteResult = await deleteLocalFile(job.srcPath)
         if (!deleteResult.ok) {
@@ -292,6 +323,14 @@ export function createTransferEngine({ queue, getConnection, createBackend, noti
         await removeEmptyDirs(conn.localFolder, job.srcPath, log)
       }
     } catch (err) {
+      // A cancelled job stays cancelled whatever its aborted transfer reports;
+      // in particular a network error from it never puts it back to PENDING.
+      const current = queue.listJobs().find((candidate) => candidate.id === job.id)
+      if (current?.status === STATUS.ERROR) {
+        emit('cancelled', { jobId: job.id, job: current, afterTransfer: true })
+        log('info', `Cancelled transfer ended: ${job.filename} (${err.message})`)
+        return
+      }
       if (isNetworkError(err)) {
         requeueAfterNetworkFailure(job, err)
         return
@@ -307,8 +346,23 @@ export function createTransferEngine({ queue, getConnection, createBackend, noti
       notify('Transfer failed', `${job.filename}: ${friendly}`)
       log('error', `Failed: ${job.filename} [${connName}] src=${job.srcPath} → ${remotePath} — ${err.message}`)
       activity({ type: 'upload', level: 'error', connectionId: job.connectionId, title: failureTitle('upload'), detail: friendly, nav: null })
+      if (friendly === AUTH_FAILED) failPendingAfterRejectedLogin(job, connName, errorAt)
     } finally {
       inFlight = null
+      inFlightJobId = null
+    }
+  }
+
+  // A rejected login fails every job still waiting on that connection: trying
+  // the same wrong password once per file can get the PC banned by the NAS.
+  // One notification and activity entry (the failed job's) speak for all of
+  // them; each row shows the error. A job queued later tries again.
+  function failPendingAfterRejectedLogin(job, connName, errorAt) {
+    const waiting = queue.listJobs().filter((candidate) =>
+      candidate.status === STATUS.PENDING && candidate.connectionId === job.connectionId && candidate.id !== job.id)
+    for (const pending of waiting) markError(pending, AUTH_FAILED, errorAt)
+    if (waiting.length > 0) {
+      log('error', `Login rejected by ${connName}: failed ${waiting.length} more queued job(s) without trying them.`)
     }
   }
 

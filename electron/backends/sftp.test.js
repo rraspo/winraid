@@ -14,6 +14,7 @@ const state = vi.hoisted(() => ({
   mkdirImpl: null, // (remotePath) => undefined, or throws to simulate an error
   fastPut:   null, // vi.fn per test, records upload attempts
   ended:     0,    // how many SSH connections were closed
+  connects:  0,    // how many SSH connections were opened
 }))
 
 // The SSH layer pins host keys, and the pin store reads the app
@@ -27,7 +28,7 @@ vi.mock('electron', () => ({
 vi.mock('ssh2', async () => {
   const { EventEmitter } = await import('events')
   class Client extends EventEmitter {
-    connect() { setImmediate(() => this.emit('ready')) }
+    connect() { state.connects++; setImmediate(() => this.emit('ready')) }
     sftp(callback) {
       callback(null, {
         stat: (remotePath, statCallback) => {
@@ -66,6 +67,10 @@ vi.mock('../sftp-helpers.js', () => ({ setSftpTimestamps: vi.fn(() => Promise.re
 vi.mock('../logger.js', () => ({ log: vi.fn() }))
 
 import { createSftpBackend } from './sftp.js'
+import { createConnectionPool } from '../transfer/connection-pool.js'
+
+// Each call gets its own pool, so no test inherits another's connection.
+const freshPool = () => ({ pool: createConnectionPool(), key: 'conn-1' })
 
 const CFG = { host: 'nas.local', port: 22, username: 'backup', password: 'x', remotePath: '/base' }
 
@@ -88,7 +93,7 @@ describe('SFTP remote path construction (buildRemotePath, via transfer)', () => 
   it('normalizes backslashes to forward slashes when joining base and relPath', async () => {
     const job = { srcPath: 'C:\\watch\\f.mkv', filename: 'f.mkv', relPath: 'sub\\dir\\f.mkv', remoteDest: null }
 
-    await createSftpBackend(CFG).transfer(job, vi.fn())
+    await createSftpBackend(CFG, freshPool()).transfer(job, vi.fn())
 
     expect(state.statCalls[0]).toBe('/base/sub/dir/f.mkv')
   })
@@ -97,7 +102,7 @@ describe('SFTP remote path construction (buildRemotePath, via transfer)', () => 
     const cfgWithTrailingSlash = { ...CFG, remotePath: '/base//nested/' }
     const job = { srcPath: 'C:\\watch\\f.mkv', filename: 'f.mkv', relPath: '//extra//f.mkv', remoteDest: null }
 
-    await createSftpBackend(cfgWithTrailingSlash).transfer(job, vi.fn())
+    await createSftpBackend(cfgWithTrailingSlash, freshPool()).transfer(job, vi.fn())
 
     expect(state.statCalls[0]).toBe('/base/nested/extra/f.mkv')
   })
@@ -116,14 +121,14 @@ describe('SFTP mkdirpRemote — tolerates "already exists" SFTP error codes', ()
   it.each([4, 11])('resolves without throwing when mkdir fails with code %i (dir already exists)', async (code) => {
     state.mkdirImpl = () => { throw Object.assign(new Error('Failure'), { code }) }
 
-    await expect(createSftpBackend(CFG).transfer(job, vi.fn())).resolves.toEqual({})
+    await expect(createSftpBackend(CFG, freshPool()).transfer(job, vi.fn())).resolves.toEqual({})
     expect(state.fastPut).toHaveBeenCalledTimes(1)
   })
 
   it('rejects when mkdir fails with a genuine error code', async () => {
     state.mkdirImpl = () => { throw Object.assign(new Error('Permission denied'), { code: 2 }) }
 
-    await expect(createSftpBackend(CFG).transfer(job, vi.fn())).rejects.toMatchObject({ code: 2 })
+    await expect(createSftpBackend(CFG, freshPool()).transfer(job, vi.fn())).rejects.toMatchObject({ code: 2 })
     expect(state.fastPut).not.toHaveBeenCalled()
   })
 })
@@ -144,7 +149,7 @@ describe('SFTP fastPut progress forwarding', () => {
     const onProgress = vi.fn()
     const job = { srcPath: 'C:\\watch\\f.mkv', filename: 'f.mkv', relPath: 'f.mkv', remoteDest: null }
 
-    await createSftpBackend(CFG).transfer(job, onProgress)
+    await createSftpBackend(CFG, freshPool()).transfer(job, onProgress)
 
     expect(onProgress).toHaveBeenCalledWith(2048, 8192)
   })
@@ -164,12 +169,100 @@ describe('SFTP transfer — interruption', () => {
     state.fastPut = vi.fn(() => uploadStarted())   // never calls back, like a dead link
     const controller = new AbortController()
 
-    const result = createSftpBackend(CFG).transfer(
+    const result = createSftpBackend(CFG, freshPool()).transfer(
       { srcPath: 'C:\\a.mkv', filename: 'a.mkv', relPath: 'a.mkv' }, () => {}, { signal: controller.signal })
     await started
     controller.abort()
 
     await expect(result).rejects.toMatchObject({ code: 'ABORT_ERR' })
     expect(state.ended).toBeGreaterThan(0)
+  })
+})
+
+describe('SFTP transfer — the pooled connection', () => {
+  const job = (name) => ({ srcPath: `C:\\watch\\${name}`, filename: name, relPath: name, remoteDest: null })
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    state.statCalls = []
+    state.statImpl  = () => { throw notFoundError() }
+    state.mkdirImpl = () => {}
+    state.fastPut   = vi.fn((localPath, remotePath, opts, done) => done(null))
+    state.connects  = 0
+    state.ended     = 0
+  })
+
+  it('runs consecutive jobs of a connection over one SSH connection and leaves it open', async () => {
+    const backend = createSftpBackend(CFG, freshPool())
+
+    await backend.transfer(job('a.mkv'), vi.fn())
+    await backend.transfer(job('b.mkv'), vi.fn())
+    await backend.transfer(job('c.mkv'), vi.fn())
+
+    expect(state.connects).toBe(1)
+    expect(state.ended).toBe(0)
+    expect(state.fastPut).toHaveBeenCalledTimes(3)
+  })
+
+  it('keeps the connection after an SFTP status error (the server answered; the link is fine)', async () => {
+    const backend = createSftpBackend(CFG, freshPool())
+    state.fastPut = vi.fn()
+      .mockImplementationOnce((localPath, remotePath, opts, done) => done(Object.assign(new Error('Permission denied'), { code: 3 })))
+      .mockImplementation((localPath, remotePath, opts, done) => done(null))
+
+    await expect(backend.transfer(job('a.mkv'), vi.fn())).rejects.toMatchObject({ code: 3 })
+    await backend.transfer(job('b.mkv'), vi.fn())
+
+    expect(state.connects).toBe(1)
+  })
+
+  it('discards the connection after a transport error and opens a new one for the next job', async () => {
+    const backend = createSftpBackend(CFG, freshPool())
+    state.fastPut = vi.fn()
+      .mockImplementationOnce((localPath, remotePath, opts, done) => done(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })))
+      .mockImplementation((localPath, remotePath, opts, done) => done(null))
+
+    await expect(backend.transfer(job('a.mkv'), vi.fn())).rejects.toMatchObject({ code: 'EPIPE' })
+    expect(state.ended).toBe(1)
+    await backend.transfer(job('b.mkv'), vi.fn())
+
+    expect(state.connects).toBe(2)
+  })
+
+  it('discards an aborted connection, so the next job does not inherit the half-written channel', async () => {
+    const backend = createSftpBackend(CFG, freshPool())
+    let uploadStarted
+    const started = new Promise((resolve) => { uploadStarted = resolve })
+    state.fastPut = vi.fn()
+      .mockImplementationOnce(() => uploadStarted())
+      .mockImplementation((localPath, remotePath, opts, done) => done(null))
+    const controller = new AbortController()
+
+    const aborted = backend.transfer(job('a.mkv'), vi.fn(), { signal: controller.signal })
+    await started
+    controller.abort()
+    await expect(aborted).rejects.toMatchObject({ code: 'ABORT_ERR' })
+    await backend.transfer(job('b.mkv'), vi.fn())
+
+    expect(state.connects).toBe(2)
+  })
+
+  it('opens a new connection when the connection settings changed', async () => {
+    const connection = freshPool()
+
+    await createSftpBackend(CFG, connection).transfer(job('a.mkv'), vi.fn())
+    await createSftpBackend({ ...CFG, password: 'changed' }, connection).transfer(job('b.mkv'), vi.fn())
+
+    expect(state.connects).toBe(2)
+    expect(state.ended).toBe(1)
+  })
+
+  it('never shares a connection between two configured connections', async () => {
+    const { pool } = freshPool()
+
+    await createSftpBackend(CFG, { pool, key: 'conn-1' }).transfer(job('a.mkv'), vi.fn())
+    await createSftpBackend(CFG, { pool, key: 'conn-2' }).transfer(job('b.mkv'), vi.fn())
+
+    expect(state.connects).toBe(2)
   })
 })

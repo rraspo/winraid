@@ -1,5 +1,6 @@
 import { stat } from 'fs/promises'
 import { posix } from 'path'
+import { createHash } from 'crypto'
 import { log } from '../logger.js'
 import { setSftpTimestamps } from '../sftp-helpers.js'
 import { createSshConnection } from '../ssh-connection.js'
@@ -11,10 +12,13 @@ import { findAvailableRelPath } from '../duplicate-names.js'
 
 /**
  * @param {{ host, port, username, password, keyPath, remotePath }} cfg
+ * @param {{ pool: ReturnType<import('../transfer/connection-pool.js').createConnectionPool>, key: string }} connection
+ *   the transfer engine's connection pool and the configured connection's id:
+ *   every job of that connection runs over the one SSH connection the pool keeps
  * @returns {{ transfer(job, onProgress, opts): Promise<object> }}
  */
-export function createSftpBackend(cfg) {
-  return { transfer: (job, onProgress, opts) => transfer(cfg, job, onProgress, opts) }
+export function createSftpBackend(cfg, { pool, key }) {
+  return { transfer: (job, onProgress, opts) => transfer(cfg, pool, key, job, onProgress, opts) }
 }
 
 // ---------------------------------------------------------------------------
@@ -28,31 +32,58 @@ export function createSftpBackend(cfg) {
  *   protectPreexisting?: boolean,  // delete-local connection: never skip past or overwrite a remote file this job didn't write
  *   renameDuplicates?: boolean,    // resolve name conflicts as "name (n).ext" instead of reporting them
  *   onUploadStart?: (targetRelPath: string) => void|Promise<void>,  // called with the final rel path before the first byte is written
- *   signal?: AbortSignal,          // aborting closes the connection and rejects with code ABORT_ERR
+ *   signal?: AbortSignal,          // aborting discards the connection and rejects with code ABORT_ERR
  * }} [opts]
  * @returns {Promise<{ skipped?: true, conflict?: true, renamedTo?: string }>}
  */
-async function transfer(cfg, job, onProgress, opts = {}) {
+async function transfer(cfg, pool, key, job, onProgress, opts = {}) {
   const { signal } = opts
   if (signal?.aborted) throw interruptedError()
-  const { conn, sftp } = await connect(cfg)
+  const lease = await pool.acquire(key, connectionSignature(cfg), async () => {
+    const opened = await connect(cfg)
+    // One line per SSH connection, so a log shows how many a batch needed.
+    log('info', `SFTP connection opened for transfers: ${cfg.host}:${cfg.port || 22}`)
+    return opened
+  })
 
-  // Closing the connection is what unblocks an upload stuck on a dead link;
+  // Discarding the connection is what unblocks an upload stuck on a dead link;
   // the race makes the transfer reject even if ssh2 never reports the close.
+  // An aborted SFTP write leaves the channel in an unknown state, so the
+  // connection is never handed to another job.
   let onAbort
   const aborted = new Promise((_resolve, reject) => {
-    onAbort = () => { try { conn.end() } catch { /* already closed */ } reject(interruptedError()) }
+    onAbort = () => { lease.discard(); reject(interruptedError()) }
     signal?.addEventListener('abort', onAbort, { once: true })
   })
   aborted.catch(() => {})
 
   try {
     if (signal?.aborted) onAbort()
-    return await Promise.race([aborted, uploadJob(cfg, job, onProgress, opts, sftp)])
+    const result = await Promise.race([aborted, uploadJob(cfg, job, onProgress, opts, lease.session)])
+    lease.release()
+    return result
+  } catch (err) {
+    if (leavesConnectionUsable(err, job)) lease.release()
+    else lease.discard()
+    throw err
   } finally {
     signal?.removeEventListener('abort', onAbort)
-    conn.end()
   }
+}
+
+// A status reply from the SFTP server (numeric code: no such file, permission
+// denied, failure) or an error reading the local source leaves the link as it
+// was. Anything else may mean the link itself broke, so it is not reused.
+function leavesConnectionUsable(err, job) {
+  return typeof err?.code === 'number' || (err?.path != null && err.path === job.srcPath)
+}
+
+// Changes whenever a setting that shapes the SSH login changes, so an edited
+// connection never keeps running over a link opened with the old settings.
+function connectionSignature(cfg) {
+  return createHash('sha256')
+    .update(JSON.stringify([cfg.host, cfg.port || 22, cfg.username, cfg.password ?? '', cfg.keyPath ?? '']))
+    .digest('hex')
 }
 
 function interruptedError() {
@@ -115,6 +146,8 @@ async function uploadJob(cfg, job, onProgress, opts, sftp) {
 // Connection
 // ---------------------------------------------------------------------------
 
+// Resolves the client (for the pool to watch and close) and the SFTP channel
+// opened on it, which every job leased from the pool reuses.
 async function connect(cfg) {
   // Connection setup (config, tilde-expanded key, ready/error) is centralized
   // in ssh-connection.js; here we just open the SFTP channel on top.
@@ -126,7 +159,7 @@ async function connect(cfg) {
   return new Promise((resolve, reject) => {
     conn.sftp((err, sftp) => {
       if (err) { conn.end(); return reject(err) }
-      resolve({ conn, sftp })
+      resolve({ client: conn, session: sftp })
     })
   })
 }
@@ -233,7 +266,7 @@ function sftpMkdir(sftp, remotePath) {
  */
 export async function openRemoteChecker(cfg) {
   const base = cfg.remotePath.replace(/\\/g, '/')
-  const { conn, sftp } = await connect(cfg)
+  const { client: conn, session: sftp } = await connect(cfg)
   return {
     async exists(relPath) {
       const full = posix.join(base, relPath.replace(/\\/g, '/'))

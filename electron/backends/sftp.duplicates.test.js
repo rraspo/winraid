@@ -53,6 +53,10 @@ vi.mock('../sftp-helpers.js', () => ({ setSftpTimestamps: vi.fn(() => Promise.re
 vi.mock('../logger.js', () => ({ log: vi.fn() }))
 
 import { createSftpBackend } from './sftp.js'
+import { createConnectionPool } from '../transfer/connection-pool.js'
+
+// Each call gets its own pool, so no test inherits another's connection.
+const freshPool = () => ({ pool: createConnectionPool(), key: 'conn-1' })
 
 const CFG = { host: 'nas.local', port: 22, username: 'backup', password: 'x', remotePath: '/backups' }
 const JOB = { srcPath: 'C:\\watch\\movie.mkv', filename: 'movie.mkv', relPath: 'movie.mkv', remoteDest: null }
@@ -76,7 +80,7 @@ describe('SFTP duplicate handling for delete-local connections', () => {
     state.remoteSizes.set('/backups/movie.mkv', 555)
     const opts = protectOpts({ renameDuplicates: true })
 
-    const result = await createSftpBackend(CFG).transfer({ ...JOB }, vi.fn(), opts)
+    const result = await createSftpBackend(CFG, freshPool()).transfer({ ...JOB }, vi.fn(), opts)
 
     expect(result).toEqual({ renamedTo: 'movie (1).mkv' })
     expect(uploadedPaths()).toEqual(['/backups/movie (1).mkv'])
@@ -88,7 +92,7 @@ describe('SFTP duplicate handling for delete-local connections', () => {
     state.remoteSizes.set('/backups/movie (1).mkv', 556)
     state.remoteSizes.set('/backups/movie (2).mkv', 557)
 
-    const result = await createSftpBackend(CFG).transfer({ ...JOB }, vi.fn(), protectOpts({ renameDuplicates: true }))
+    const result = await createSftpBackend(CFG, freshPool()).transfer({ ...JOB }, vi.fn(), protectOpts({ renameDuplicates: true }))
 
     expect(result).toEqual({ renamedTo: 'movie (3).mkv' })
     expect(uploadedPaths()).toEqual(['/backups/movie (3).mkv'])
@@ -97,7 +101,7 @@ describe('SFTP duplicate handling for delete-local connections', () => {
   it('renames even when the remote file has the SAME size — a fresh job never wrote it', async () => {
     state.remoteSizes.set('/backups/movie.mkv', LOCAL_SIZE)
 
-    const result = await createSftpBackend(CFG).transfer({ ...JOB }, vi.fn(), protectOpts({ renameDuplicates: true }))
+    const result = await createSftpBackend(CFG, freshPool()).transfer({ ...JOB }, vi.fn(), protectOpts({ renameDuplicates: true }))
 
     expect(result).toEqual({ renamedTo: 'movie (1).mkv' })
   })
@@ -106,7 +110,7 @@ describe('SFTP duplicate handling for delete-local connections', () => {
     state.remoteSizes.set('/backups/movie.mkv', 555)
     const opts = protectOpts()
 
-    const result = await createSftpBackend(CFG).transfer({ ...JOB }, vi.fn(), opts)
+    const result = await createSftpBackend(CFG, freshPool()).transfer({ ...JOB }, vi.fn(), opts)
 
     expect(result).toEqual({ conflict: true })
     expect(state.fastPut).not.toHaveBeenCalled()
@@ -116,7 +120,7 @@ describe('SFTP duplicate handling for delete-local connections', () => {
   it('reports a conflict even for a same-size remote file — never silently skips a fresh job', async () => {
     state.remoteSizes.set('/backups/movie.mkv', LOCAL_SIZE)
 
-    const result = await createSftpBackend(CFG).transfer({ ...JOB }, vi.fn(), protectOpts())
+    const result = await createSftpBackend(CFG, freshPool()).transfer({ ...JOB }, vi.fn(), protectOpts())
 
     expect(result).toEqual({ conflict: true })
     expect(state.fastPut).not.toHaveBeenCalled()
@@ -125,7 +129,7 @@ describe('SFTP duplicate handling for delete-local connections', () => {
   it('uploads normally at the original name when the target is free', async () => {
     const opts = protectOpts({ renameDuplicates: true })
 
-    const result = await createSftpBackend(CFG).transfer({ ...JOB }, vi.fn(), opts)
+    const result = await createSftpBackend(CFG, freshPool()).transfer({ ...JOB }, vi.fn(), opts)
 
     expect(result).toEqual({})
     expect(uploadedPaths()).toEqual(['/backups/movie.mkv'])
@@ -136,7 +140,7 @@ describe('SFTP duplicate handling for delete-local connections', () => {
     state.remoteSizes.set('/backups/movie (1).mkv', LOCAL_SIZE)
     const job = { ...JOB, targetRelPath: 'movie (1).mkv' }
 
-    const result = await createSftpBackend(CFG).transfer(job, vi.fn(), protectOpts({ renameDuplicates: true }))
+    const result = await createSftpBackend(CFG, freshPool()).transfer(job, vi.fn(), protectOpts({ renameDuplicates: true }))
 
     expect(result).toEqual({ skipped: true })
     expect(state.fastPut).not.toHaveBeenCalled()
@@ -146,7 +150,7 @@ describe('SFTP duplicate handling for delete-local connections', () => {
     state.remoteSizes.set('/backups/movie (1).mkv', 10) // truncated leftover from the aborted attempt
     const job = { ...JOB, targetRelPath: 'movie (1).mkv' }
 
-    const result = await createSftpBackend(CFG).transfer(job, vi.fn(), protectOpts({ renameDuplicates: true }))
+    const result = await createSftpBackend(CFG, freshPool()).transfer(job, vi.fn(), protectOpts({ renameDuplicates: true }))
 
     expect(result).toEqual({ renamedTo: 'movie (1).mkv' })
     expect(uploadedPaths()).toEqual(['/backups/movie (1).mkv'])
@@ -155,11 +159,11 @@ describe('SFTP duplicate handling for delete-local connections', () => {
   it('keeps legacy skip/overwrite semantics when protectPreexisting is off (copy connections)', async () => {
     state.remoteSizes.set('/backups/movie.mkv', LOCAL_SIZE)
 
-    const sameSize = await createSftpBackend(CFG).transfer({ ...JOB }, vi.fn(), { protectPreexisting: false })
+    const sameSize = await createSftpBackend(CFG, freshPool()).transfer({ ...JOB }, vi.fn(), { protectPreexisting: false })
     expect(sameSize).toEqual({ skipped: true })
 
     state.remoteSizes.set('/backups/movie.mkv', 999)
-    const differentSize = await createSftpBackend(CFG).transfer({ ...JOB }, vi.fn(), { protectPreexisting: false })
+    const differentSize = await createSftpBackend(CFG, freshPool()).transfer({ ...JOB }, vi.fn(), { protectPreexisting: false })
     expect(differentSize).toEqual({})
     expect(uploadedPaths()).toEqual(['/backups/movie.mkv'])
   })

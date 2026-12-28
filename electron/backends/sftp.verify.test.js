@@ -51,6 +51,10 @@ vi.mock('../sftp-helpers.js', () => ({ setSftpTimestamps: vi.fn(() => Promise.re
 vi.mock('../logger.js', () => ({ log: vi.fn() }))
 
 import { createSftpBackend } from './sftp.js'
+import { createConnectionPool } from '../transfer/connection-pool.js'
+
+// Each call gets its own pool, so no test inherits another's connection.
+const freshPool = () => ({ pool: createConnectionPool(), key: 'conn-1' })
 
 const CFG = { host: 'nas.local', port: 22, username: 'backup', password: 'x', remotePath: '/backups' }
 const JOB = { srcPath: 'C:\\watch\\movie.mkv', filename: 'movie.mkv', relPath: 'movie.mkv', remoteDest: null }
@@ -66,7 +70,7 @@ describe('SFTP skip integrity', () => {
     // The audit scenario: a 0-byte leftover from an aborted earlier run.
     state.remoteStat = { size: 0, mtime: 1_700_000_000 }
 
-    const result = await createSftpBackend(CFG).transfer({ ...JOB }, vi.fn())
+    const result = await createSftpBackend(CFG, freshPool()).transfer({ ...JOB }, vi.fn())
 
     expect(result?.skipped).not.toBe(true)
     expect(state.fastPut).toHaveBeenCalledTimes(1)
@@ -75,7 +79,7 @@ describe('SFTP skip integrity', () => {
   it('skips only when the remote size matches the local size', async () => {
     state.remoteStat = { size: LOCAL_SIZE, mtime: 1_700_000_000 }
 
-    const result = await createSftpBackend(CFG).transfer({ ...JOB }, vi.fn())
+    const result = await createSftpBackend(CFG, freshPool()).transfer({ ...JOB }, vi.fn())
 
     expect(result).toEqual({ skipped: true })
     expect(state.fastPut).not.toHaveBeenCalled()
@@ -84,7 +88,7 @@ describe('SFTP skip integrity', () => {
   it('still uploads normally when the remote file does not exist', async () => {
     state.remoteStat = null
 
-    const result = await createSftpBackend(CFG).transfer({ ...JOB }, vi.fn())
+    const result = await createSftpBackend(CFG, freshPool()).transfer({ ...JOB }, vi.fn())
 
     expect(result?.skipped).not.toBe(true)
     expect(state.fastPut).toHaveBeenCalledTimes(1)
