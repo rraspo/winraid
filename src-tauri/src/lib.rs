@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tauri::{Emitter, Manager, WindowEvent};
 
 pub fn run() {
-    let ported = tauri::generate_handler![
+    let ported: fn(tauri::ipc::Invoke) -> bool = tauri::generate_handler![
         commands::app_version,
         commands::window_minimize,
         commands::window_toggle_maximize,
