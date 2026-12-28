@@ -3,6 +3,7 @@ pub mod commands;
 pub mod config;
 pub mod desktop;
 pub mod media;
+mod media_runtime;
 pub mod remote;
 pub mod shell;
 pub mod watcher;
@@ -67,6 +68,23 @@ pub fn run() {
         commands::watcher_list,
         commands::watcher_pause_all,
         commands::watcher_resume_all,
+        media_runtime::cache_thumb_size,
+        media_runtime::cache_clear_thumbs,
+        media_runtime::cache_invalidate_file,
+        media_runtime::cache_video_frame_get,
+        media_runtime::cache_video_frame_save,
+        media_runtime::remote_media_scan,
+        media_runtime::remote_media_cancel,
+        media_runtime::remote_media_playability,
+        media_runtime::remote_video_frame_rate,
+        media_runtime::remote_trim_video,
+        media_runtime::remote_rotate_video,
+        media_runtime::remote_crop_video,
+        media_runtime::remote_edit_cancel,
+        media_runtime::trim_capability,
+        media_runtime::trim_download_ffmpeg,
+        media_runtime::trim_cancel_ffmpeg_download,
+        media_runtime::trim_locate_ffmpeg,
     ];
 
     let app = tauri::Builder::default()
@@ -80,6 +98,10 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_autostart::Builder::new().args([START_HIDDEN_ARG]).build())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
+        .register_asynchronous_uri_scheme_protocol(media::PROTOCOL_SCHEME, |context, request, responder| {
+            media_runtime::serve_protocol(context.app_handle().clone(), request, move |response| responder.respond(response));
+        })
         .manage(shell::ShellState::default())
         .invoke_handler(move |invoke| {
             // Everything the renderer can call goes through window.winraid, so
@@ -117,7 +139,10 @@ pub fn run() {
             // The download manager spawns its jobs on the runtime it is made in.
             let browse_handle = app.handle().clone();
             let browse = tauri::async_runtime::block_on(async move { browse::BrowseState::new(&browse_handle) });
+            let media_pool = browse.pool.clone();
             app.manage(browse);
+            let media_data = user_data.clone().unwrap_or_else(|_| std::env::temp_dir().join("WinRaid"));
+            app.manage(media_runtime::MediaState::new(media_pool, media_data));
 
             let args: Vec<String> = std::env::args().skip(1).collect();
             let start_hidden = starts_hidden(&args);

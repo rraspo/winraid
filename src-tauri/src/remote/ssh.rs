@@ -461,6 +461,103 @@ impl RemoteSession for SshSession {
 }
 
 impl SshSession {
+    /// Up to `length` bytes of a remote file from `start`, fewer only when the
+    /// file ends first. Reads are pipelined ([`READS_IN_FLIGHT`] outstanding)
+    /// and a short reply is completed before moving on, so the bytes come
+    /// back in order without gaps.
+    pub async fn read_range(&self, path: &str, start: u64, length: u64) -> Result<Vec<u8>, SessionError> {
+        let handle = self
+            .sftp
+            .open(path.to_string(), OpenFlags::READ, FileAttributes::empty())
+            .await
+            .map_err(sftp_error)?
+            .handle;
+        let result = self.read_range_open(&handle, start, length).await;
+        self.close_handle(handle).await;
+        result
+    }
+
+    async fn read_range_open(&self, handle: &SftpHandle, start: u64, length: u64) -> Result<Vec<u8>, SessionError> {
+        let end = start.saturating_add(length);
+        let read_at = |offset: u64| {
+            let wanted = u32::try_from((end - offset).min(u64::from(READ_CHUNK))).unwrap_or(READ_CHUNK);
+            let request = self.sftp.read(handle.clone(), offset, wanted);
+            async move { (offset, wanted, request.await) }
+        };
+        let mut pending = FuturesOrdered::new();
+        let mut next_offset = start;
+        while pending.len() < READS_IN_FLIGHT && next_offset < end {
+            pending.push_back(read_at(next_offset));
+            next_offset += u64::from(READ_CHUNK);
+        }
+        let mut collected: Vec<u8> = Vec::with_capacity(usize::try_from(length).unwrap_or(0));
+        let mut reached_eof = false;
+        while let Some((offset, wanted, reply)) = pending.next().await {
+            let mut data = match reply {
+                Ok(data) if !data.data.is_empty() => data.data,
+                Ok(_) => {
+                    reached_eof = true;
+                    continue;
+                }
+                Err(error) if is_eof(&error) => {
+                    reached_eof = true;
+                    continue;
+                }
+                Err(error) => return Err(sftp_error(error)),
+            };
+            let mut position = offset;
+            loop {
+                collected.extend_from_slice(&data);
+                position += data.len() as u64;
+                if position >= offset + u64::from(wanted) {
+                    break;
+                }
+                match self.sftp.read(handle.clone(), position, u32::try_from(offset + u64::from(wanted) - position).unwrap_or(READ_CHUNK)).await {
+                    Ok(more) if !more.data.is_empty() => data = more.data,
+                    Ok(_) => break,
+                    Err(error) if is_eof(&error) => {
+                        reached_eof = true;
+                        break;
+                    }
+                    Err(error) => return Err(sftp_error(error)),
+                }
+            }
+            if !reached_eof && next_offset < end {
+                pending.push_back(read_at(next_offset));
+                next_offset += u64::from(READ_CHUNK);
+            }
+        }
+        Ok(collected)
+    }
+
+    /// Copies a local file to `remote_path`, creating or truncating it.
+    pub async fn upload_file(&self, local_path: &Path, remote_path: &str) -> Result<(), SessionError> {
+        use tokio::io::AsyncReadExt;
+        let mut file = tokio::fs::File::open(local_path).await.map_err(local_error)?;
+        let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE;
+        let handle = self.sftp.open(remote_path.to_string(), flags, FileAttributes::empty()).await.map_err(sftp_error)?.handle;
+        let mut buffer = vec![0u8; WRITE_CHUNK];
+        let mut offset = 0u64;
+        loop {
+            let read = match file.read(&mut buffer).await {
+                Ok(read) => read,
+                Err(error) => {
+                    self.close_handle(handle).await;
+                    return Err(local_error(error));
+                }
+            };
+            if read == 0 {
+                break;
+            }
+            if let Err(error) = self.sftp.write(handle.clone(), offset, buffer[..read].to_vec()).await {
+                self.close_handle(handle).await;
+                return Err(sftp_error(error));
+            }
+            offset += read as u64;
+        }
+        self.sftp.close(handle).await.map(|_| ()).map_err(sftp_error)
+    }
+
     /// Pipelined read of an open remote file: up to [`READS_IN_FLIGHT`] reads
     /// outstanding, written to disk in order. A short read is completed
     /// before moving on, so the file is written without gaps.

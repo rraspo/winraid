@@ -78,6 +78,23 @@ pub const PORTED: &[&str] = &[
     "watcher_list",
     "watcher_pause_all",
     "watcher_resume_all",
+    "cache_thumb_size",
+    "cache_clear_thumbs",
+    "cache_invalidate_file",
+    "cache_video_frame_get",
+    "cache_video_frame_save",
+    "remote_media_scan",
+    "remote_media_cancel",
+    "remote_media_playability",
+    "remote_video_frame_rate",
+    "remote_trim_video",
+    "remote_rotate_video",
+    "remote_crop_video",
+    "remote_edit_cancel",
+    "trim_capability",
+    "trim_download_ffmpeg",
+    "trim_cancel_ffmpeg_download",
+    "trim_locate_ffmpeg",
 ];
 
 #[derive(Debug, Serialize)]
