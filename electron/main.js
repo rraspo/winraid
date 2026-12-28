@@ -45,6 +45,8 @@ import {
 } from './size-tools.js'
 import { createSizeScanner } from './size-scan.js'
 import { createSizeCache } from './size-cache.js'
+import { createBackupControl } from './backup-control.js'
+import { checkBackupRequest } from './backup-request.js'
 import { shQuote } from './shell-quote.js'
 import { buildRemoteTreeCommand } from './remote-tree-cmd.js'
 import { isWithinBase } from './path-guard.js'
@@ -114,8 +116,7 @@ let isQuitting  = false  // set before app.quit() so the close handler lets the 
 // The transfer engine; this file only wires it (start/stop/pause/resume/interrupt/cancel).
 const transferEngine = createAppTransferEngine()
 
-let _backupCurrentToken = null  // per-run cancellation token for backup:run
-let _backupCurrentConn  = null  // active SSH Client during backup:run — used to interrupt fastGet
+const _backupControl = createBackupControl()  // cancellation and active SSH client of backup:run
 
 // The tray flyout window, created lazily on first open — see
 // createTrayFlyoutWindow() below.
@@ -2597,37 +2598,20 @@ function registerIPC() {
 
   // -- Backup: NAS → local SFTP download -------------------------------------
   ipcMain.handle('backup:run', async (_e, cfg) => {
-    // Per-run token: if a second run starts while one is in flight, the first
-    // is superseded and will abort itself when it next checks the token.
-    const myToken = {}
-    if (_backupCurrentToken) _backupCurrentToken.cancelled = true
-    _backupCurrentToken = myToken
-    myToken.cancelled = false
+    const refusal = checkBackupRequest(cfg, app.getPath('home'))
+    if (refusal) return { ok: false, error: refusal }
+
+    // If a second run starts while one is in flight, the first is superseded
+    // and aborts itself when it next checks its run.
+    const myToken = _backupControl.begin()
     const stats = { files: 0, skipped: 0, bytes: 0, totalBytes: 0, errors: [] }
 
-    // Validate the renderer-supplied localDest against the user home directory.
-    // A renderer passing a broad path (e.g. C:\) would make the per-file
-    // traversal guard inside the loop trivially pass for any file, so we
-    // require localDest to be a subdirectory of home before proceeding.
-    if (typeof cfg.localDest !== 'string' || !cfg.localDest.trim()) {
-      return { ok: false, error: 'invalid destination' }
-    }
-    const homeDir      = app.getPath('home')
-    const homePrefix   = homeDir.endsWith(sep) ? homeDir : homeDir + sep
-    const resolvedDest = resolve(cfg.localDest)
-    if (resolvedDest === homeDir || !resolvedDest.startsWith(homePrefix)) {
-      return { ok: false, error: 'invalid destination' }
-    }
-
-    // Resolve the connection from the renderer-supplied connectionId
     const { connectionId } = cfg
-    if (!connectionId || typeof connectionId !== 'string') {
-      return { ok: false, error: 'connectionId is required.' }
-    }
     const { getConfig } = await import('./config.js')
     const appCfg = getConfig()
     const activeConn = (appCfg.connections ?? []).find((c) => c.id === connectionId)
     if (!activeConn || activeConn.type !== 'sftp') {
+      _backupControl.finish(myToken)
       return { ok: false, error: 'No active SFTP connection configured.' }
     }
     const sftpCfg = activeConn.sftp
@@ -2642,12 +2626,13 @@ function registerIPC() {
     } catch (err) {
       // A key-read failure keeps its own message (no "SSH connection failed"
       // prefix, no log) exactly as before; connect/sftp errors are wrapped.
+      _backupControl.finish(myToken)
       if (err.code === 'KEY_READ_FAILED') return { ok: false, error: err.message }
       log('error', `Backup: SSH connection failed — ${err.message}`)
       return { ok: false, error: `SSH connection failed: ${err.message}` }
     }
 
-    _backupCurrentConn = conn
+    _backupControl.attach(myToken, conn)
     log('info', `Backup started — ${cfg.sources.length} source(s) → ${cfg.localDest}`)
 
     try {
@@ -2715,8 +2700,7 @@ function registerIPC() {
         }
       }
     } finally {
-      _backupCurrentConn = null
-      conn.end()
+      _backupControl.finish(myToken)
     }
 
     stats.totalBytes = await calcDirSize(cfg.localDest)
@@ -2731,11 +2715,7 @@ function registerIPC() {
   })
 
   ipcMain.handle('backup:cancel', () => {
-    if (_backupCurrentToken) _backupCurrentToken.cancelled = true
-    if (_backupCurrentConn) {
-      try { _backupCurrentConn.end() } catch { /* already closed */ }
-      _backupCurrentConn = null
-    }
+    _backupControl.cancel()
     return { ok: true }
   })
 
