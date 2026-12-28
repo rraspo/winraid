@@ -35,6 +35,9 @@ export function createFakeNas() {
     entries: new Map(),     // remote path -> { dir } | { size, mtime, atime }
     connects: [],           // { cfg, options, at } per connection attempt
     connectEnds: 0,
+    openLinks: new Set(),   // SSH connections currently open (not ended, not dropped)
+    // The NAS drops every open connection (sshd restarted, cable pulled).
+    dropAll() { for (const link of [...nas.openLinks]) link.dropByServer() },
     mkdirCalls: [],
     putCalls: [],           // { local, remote, size } per upload started
     setstatCalls: [],
@@ -169,10 +172,44 @@ export async function createEngine(options = {}) {
         nas.connects.push({ cfg, options: connectOptions, at: Date.now() })
         const failure = typeof nas.connectError === 'function' ? nas.connectError(cfg) : nas.connectError
         if (failure) throw failure
-        return {
-          sftp: (cb) => cb(null, sftp),
-          end: () => { nas.connectEnds += 1 },
+        // Shaped like an ssh2 Client: end() closes it and emits 'end' then
+        // 'close'; the server dropping it emits 'close' alone.
+        const listeners = new Map()
+        let open = true
+        const emit = (name, ...args) => { for (const fn of listeners.get(name) ?? []) fn(...args) }
+        const link = {
+          sftp: (cb) => (open ? cb(null, sftp) : cb(sftpError('Not connected'))),
+          end: () => {
+            nas.connectEnds += 1
+            if (!open) return
+            open = false
+            nas.openLinks.delete(link)
+            emit('end')
+            emit('close')
+          },
+          on(name, fn) {
+            if (!listeners.has(name)) listeners.set(name, [])
+            listeners.get(name).push(fn)
+            return link
+          },
+          once(name, fn) {
+            const wrapped = (...args) => { link.off(name, wrapped); fn(...args) }
+            return link.on(name, wrapped)
+          },
+          off(name, fn) {
+            listeners.set(name, (listeners.get(name) ?? []).filter((candidate) => candidate !== fn))
+            return link
+          },
+          removeListener(name, fn) { return link.off(name, fn) },
+          dropByServer() {
+            if (!open) return
+            open = false
+            nas.openLinks.delete(link)
+            emit('close')
+          },
         }
+        nas.openLinks.add(link)
+        return link
       },
     }
   })

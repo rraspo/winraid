@@ -59,16 +59,18 @@
 //  The local source
 //   R12 Delete-local connections remove the source (Recycle Bin first, an
 //       outright delete if the bin refuses) only after the upload completed.
-//       Never after a failure, a network requeue, a conflict, or a skip.
+//       Never after a failure, a network requeue or a conflict. A skip deletes
+//       it only when the job resumes its own upload (targetRelPath set): the
+//       remote copy is then the job's, finished before the app went down.
 //   R13 mirror_clean also removes emptied parent folders up to, never
 //       including, the watched root, unless keepEmptyDirs; only after a real
 //       transfer (not a skip). Folders that still hold anything stay.
-//   R14 A job cancelled while it was uploading is not overwritten with DONE:
-//       it stays ERROR "Cancelled", the local source is kept even on a
-//       delete-local connection, no completion notification. The bytes the
-//       upload already wrote stay on the remote (cancel does not abort).
-//       Cancelling a PENDING job removes it. (The cancel handler lives in the
-//       composition root today; the harness reproduces it against the queue.)
+//   R14 A job cancelled while it was uploading is aborted within a second and
+//       is not overwritten with DONE: it stays ERROR "Cancelled", the local
+//       source is kept even on a delete-local connection, no completion
+//       notification, and a network error from the aborted upload never puts
+//       it back to PENDING. The queue moves on to the next job.
+//       Cancelling a PENDING job removes it.
 //
 //  Failure handling
 //   R15 Network errors do not fail a job; it goes back to PENDING (progress 0)
@@ -95,12 +97,24 @@
 //   R20 The queue survives the app quitting; a job that was TRANSFERRING comes
 //       back PENDING and is transferred again; DONE jobs are not repeated.
 //
+//  The SSH connection
+//   R21 Each configured connection has at most one SSH connection, opened on
+//       its first job and reused by every job after it; two configured
+//       connections never share one.
+//   R22 It is closed after 30 s with no job (measured on the engine's clock,
+//       which advanceTime moves), and on stop() or quit. The next job opens a
+//       new one.
+//   R23 A connection that errors or that the server closes is never reused:
+//       the job it was carrying is requeued (R15) and the retry opens a fresh
+//       connection. A connection closed while idle is replaced on the next job
+//       without failing or requeueing it.
+//   R24 An authentication failure makes one connection attempt and fails every
+//       PENDING job of that configured connection with "Authentication
+//       failed" (a wrong password must not be tried once per file: the NAS may
+//       ban the address). Other connections' jobs are unaffected; a job queued
+//       afterwards tries again.
+//
 // CURRENT BEHAVIOUR, questionable (kept as is; each is marked where tested):
-//   Q1  A resumed job on a delete-local connection whose remote copy is already
-//       complete is skipped and its local source is NEVER deleted (the move
-//       promise is broken after a crash between upload and delete).
-//   Q2  A cancelled job whose transfer then dies on a network error is put back
-//       to PENDING, so Cancel is undone and the file is uploaded after all.
 //   Q3  ECONNREFUSED is a network error: a refused connection never fails a
 //       job, it is retried forever with backoff ("Connection refused" in the
 //       error mapping is unreachable).
@@ -354,11 +368,9 @@ describe('a name that already exists on the remote', () => {
     expect(engine.localExists(src)).toBe(false)
   })
 
-  // CURRENT BEHAVIOUR, questionable: a resumed job whose upload had in fact
-  // finished (the app died before deleting the source) is skipped, and a skip
-  // never deletes the source, so the file the connection promised to move
-  // stays on disk for good.
-  it('skips a resumed delete-local job whose remote copy is complete and leaves its source in place', async () => {
+  // The app died after the upload finished but before the source was
+  // deleted: the remote copy is the job's own, so the move is completed.
+  it('finishes the move of a resumed delete-local job whose remote copy is complete', async () => {
     const engine = await boot({ connection: MOVE })
     engine.nas.seedFile(`${REMOTE}/a.mkv`, 1000)
     const src = engine.localFile('a.mkv', BODY)
@@ -368,7 +380,8 @@ describe('a name that already exists on the remote', () => {
 
     expect(engine.eventsOf('skipped')).toEqual([{ type: 'skipped', jobId: id }])
     expect(engine.job(id).status).toBe('DONE')
-    expect(engine.localExists(src)).toBe(true)
+    expect(engine.nas.putCalls).toHaveLength(0)
+    expect(engine.localExists(src)).toBe(false)
   })
 })
 
@@ -528,7 +541,6 @@ describe('cancelling', () => {
     expect(engine.notifications.filter((n) => n.title === 'Transfer complete')).toHaveLength(0)
     expect(engine.activity).toHaveLength(0)
     expect(engine.localExists(src)).toBe(true)
-    expect(engine.nas.file(`${REMOTE}/c.mkv`).size).toBe(1000)
   })
 
   it('does not start the next job from the cancelled one being overwritten', async () => {
@@ -557,10 +569,7 @@ describe('cancelling', () => {
     expect(engine.nas.connects).toHaveLength(0)
   })
 
-  // CURRENT BEHAVIOUR, questionable: the network error handler writes PENDING
-  // over the terminal "Cancelled" state, so the cancelled file is uploaded
-  // after all once the connection is back.
-  it('is undone when the cancelled transfer then dies on a network error', async () => {
+  it('stays cancelled when the cancelled transfer then dies on a network error', async () => {
     const engine = await boot()
     engine.nas.scriptNext(async () => {
       await new Promise((resolve) => setTimeout(resolve, 150))
@@ -570,11 +579,30 @@ describe('cancelling', () => {
     engine.start()
     await engine.until(() => engine.eventsOf('started').length === 1)
     engine.cancel(id)
-    await engine.until(() => engine.eventsOf('requeued').length === 1)
+    await engine.runFor(10_000)
 
-    expect(engine.job(id).status).toBe('PENDING')
-    await engine.drain({ polls: 60 })
-    expect(engine.job(id).status).toBe('DONE')
+    expect(engine.job(id)).toMatchObject({ status: 'ERROR', errorMsg: 'Cancelled' })
+    expect(engine.eventsOf('requeued')).toHaveLength(0)
+    expect(engine.nas.putCalls).toHaveLength(1)
+  })
+
+  it('aborts the upload in flight within a second and moves on to the next job', async () => {
+    const engine = await boot()
+    engine.nas.holdNext() // never released: only an abort ends this upload
+    const first = engine.enqueue(engine.localFile('c1.mkv'), { relPath: 'c1.mkv' })
+    const second = engine.enqueue(engine.localFile('c2.mkv'), { relPath: 'c2.mkv' })
+    engine.start()
+    await engine.until(() => engine.eventsOf('started').length === 1)
+
+    const cancelledAt = Date.now()
+    engine.cancel(first)
+    await engine.until(() => engine.job(second)?.status === 'DONE', { polls: 8 })
+
+    const secondStarted = engine.eventsOf('started')[1]
+    expect(secondStarted.jobId).toBe(second)
+    expect(engine.job(first)).toMatchObject({ status: 'ERROR', errorMsg: 'Cancelled' })
+    expect(Date.now() - cancelledAt).toBeLessThanOrEqual(1_000 + 2 * POLL)
+    expect(engine.eventsOf('failed')).toHaveLength(0)
   })
 })
 
@@ -1044,5 +1072,149 @@ describe('how the link to the NAS is opened', () => {
     const config = await engine.sshConfigFor({ host: 'nas.local', username: 'user', password: ' secret ' })
 
     expect(config).toMatchObject({ host: 'nas.local', port: 22, username: 'user', password: 'secret', keepaliveInterval: 10_000, keepaliveCountMax: 3 })
+  })
+})
+
+// ---------------------------------------------------------------------------
+describe('the SSH connection', () => {
+  const OTHER = { id: 'conn-2', type: 'sftp', name: 'Backup', sftp: { host: 'other.local', port: 22, username: 'u', password: 'p', remotePath: '/b' } }
+
+  it('carries a whole batch on one connection', async () => {
+    const engine = await boot()
+    const ids = ['a', 'b', 'c', 'd', 'e'].map((name) => engine.enqueue(engine.localFile(`${name}.mkv`), { relPath: `${name}.mkv` }))
+    engine.start()
+    await engine.drain()
+
+    expect(ids.map((id) => engine.job(id).status)).toEqual(['DONE', 'DONE', 'DONE', 'DONE', 'DONE'])
+    expect(engine.nas.connects).toHaveLength(1)
+    expect(engine.nas.putCalls).toHaveLength(5)
+  })
+
+  it('keeps one connection per configured connection, never shared between them', async () => {
+    const engine = await boot()
+    engine.config.connections.push({ ...OTHER, localFolder: engine.watchDir })
+    for (const name of ['a', 'b', 'c', 'd']) {
+      engine.enqueue(engine.localFile(`${name}.mkv`), { relPath: `${name}.mkv`, connectionId: name < 'c' ? 'conn-1' : 'conn-2' })
+    }
+    engine.enqueue(engine.localFile('e.mkv'), { relPath: 'e.mkv', connectionId: 'conn-1' })
+    engine.start()
+    await engine.drain()
+
+    expect(engine.nas.connects.map((connect) => connect.cfg.host).sort()).toEqual(['nas.local', 'other.local'])
+    expect(engine.jobs().every((job) => job.status === 'DONE')).toBe(true)
+  })
+
+  it('closes the connection after 30 s without a job, and the next job opens a new one', async () => {
+    const engine = await boot()
+    engine.enqueue(engine.localFile('a.mkv'), { relPath: 'a.mkv' })
+    engine.start()
+    await engine.drain()
+
+    await engine.runFor(25_000)
+    expect(engine.nas.openLinks.size).toBe(1)
+    await engine.runFor(6_000 + 2 * POLL)
+    expect(engine.nas.openLinks.size).toBe(0)
+
+    const next = engine.enqueue(engine.localFile('b.mkv'), { relPath: 'b.mkv' })
+    await engine.until(() => engine.job(next).status === 'DONE')
+    expect(engine.nas.connects).toHaveLength(2)
+  })
+
+  it('keeps an idle connection open while jobs keep arriving', async () => {
+    const engine = await boot()
+    engine.start()
+    for (const name of ['a', 'b', 'c']) {
+      const id = engine.enqueue(engine.localFile(`${name}.mkv`), { relPath: `${name}.mkv` })
+      await engine.until(() => engine.job(id).status === 'DONE')
+      await engine.runFor(20_000)
+    }
+    expect(engine.nas.connects).toHaveLength(1)
+  })
+
+  it('closes the connection on stop', async () => {
+    const engine = await boot()
+    engine.enqueue(engine.localFile('a.mkv'), { relPath: 'a.mkv' })
+    engine.start()
+    await engine.drain()
+    expect(engine.nas.openLinks.size).toBe(1)
+
+    engine.stop()
+    await engine.runFor(POLL)
+    expect(engine.nas.openLinks.size).toBe(0)
+  })
+
+  it('reopens a connection that dropped mid-batch and retries the job it was carrying', async () => {
+    const engine = await boot()
+    const ids = ['a', 'b', 'c'].map((name) => engine.enqueue(engine.localFile(`${name}.mkv`, BODY), { relPath: `${name}.mkv` }))
+    engine.nas.scriptNext(async (ctx) => ctx.complete())
+    engine.nas.scriptNext(async (ctx) => {
+      ctx.writePartial(400)
+      ctx.step(400)
+      engine.nas.dropAll()
+      throw error('ECONNRESET')
+    })
+    engine.start()
+    await engine.drain({ polls: 60 })
+
+    expect(ids.map((id) => engine.job(id).status)).toEqual(['DONE', 'DONE', 'DONE'])
+    expect(engine.eventsOf('requeued').map((event) => event.jobId)).toEqual([ids[1]])
+    expect(engine.eventsOf('failed')).toHaveLength(0)
+    expect(engine.nas.connects).toHaveLength(2)
+    expect(engine.nas.file(`${REMOTE}/b.mkv`).size).toBe(1000)
+  })
+
+  it('never reuses a connection after an upload on it failed with a network error', async () => {
+    const engine = await boot()
+    engine.nas.failNext(error('EPIPE')) // the link is broken, though nothing reported a close
+    const id = engine.enqueue(engine.localFile('a.mkv'), { relPath: 'a.mkv' })
+    engine.start()
+    await engine.drain({ polls: 60 })
+
+    expect(engine.job(id).status).toBe('DONE')
+    expect(engine.nas.connects).toHaveLength(2)
+    expect(engine.nas.openLinks.size).toBe(1)
+  })
+
+  it('replaces a connection the server closed while idle, without failing or requeueing the next job', async () => {
+    const engine = await boot()
+    engine.enqueue(engine.localFile('a.mkv'), { relPath: 'a.mkv' })
+    engine.start()
+    await engine.drain()
+
+    engine.nas.dropAll()
+    const next = engine.enqueue(engine.localFile('b.mkv'), { relPath: 'b.mkv' })
+    await engine.until(() => engine.job(next).status === 'DONE', { polls: 4 })
+
+    expect(engine.eventsOf('requeued')).toHaveLength(0)
+    expect(engine.eventsOf('failed')).toHaveLength(0)
+    expect(engine.nas.connects).toHaveLength(2)
+  })
+
+  it('fails every pending job of the connection after one rejected login', async () => {
+    const engine = await boot()
+    engine.config.connections.push({ ...OTHER, localFolder: engine.watchDir })
+    engine.nas.connectError = (cfg) => (cfg.host === 'nas.local' ? new Error('All configured authentication methods failed') : null)
+    const mine = ['a', 'b', 'c'].map((name) => engine.enqueue(engine.localFile(`${name}.mkv`), { relPath: `${name}.mkv` }))
+    const theirs = engine.enqueue(engine.localFile('d.mkv'), { relPath: 'd.mkv', connectionId: 'conn-2' })
+    engine.start()
+    await engine.drain()
+
+    expect(mine.map((id) => engine.job(id))).toEqual(mine.map(() => expect.objectContaining({ status: 'ERROR', errorMsg: 'Authentication failed' })))
+    expect(engine.nas.connects.filter((connect) => connect.cfg.host === 'nas.local')).toHaveLength(1)
+    expect(engine.job(theirs).status).toBe('DONE')
+    expect(engine.eventsOf('requeued')).toHaveLength(0)
+  })
+
+  it('tries again for a job queued after a rejected login', async () => {
+    const engine = await boot()
+    engine.nas.connectError = new Error('All configured authentication methods failed')
+    engine.enqueue(engine.localFile('a.mkv'), { relPath: 'a.mkv' })
+    engine.start()
+    await engine.drain()
+
+    engine.nas.connectError = null // the password was corrected
+    const next = engine.enqueue(engine.localFile('b.mkv'), { relPath: 'b.mkv' })
+    await engine.until(() => engine.job(next).status === 'DONE', { polls: 4 })
+    expect(engine.nas.connects).toHaveLength(2)
   })
 })
