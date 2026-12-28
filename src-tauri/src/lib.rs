@@ -1,3 +1,4 @@
+mod browse;
 mod commands;
 pub mod config;
 pub mod desktop;
@@ -34,6 +35,29 @@ pub fn run() {
         commands::tray_open_connection,
         commands::system_accent_color,
         commands::url_fetch,
+        browse::remote_list,
+        browse::remote_tree,
+        browse::remote_entry_info,
+        browse::remote_move,
+        browse::remote_copy,
+        browse::remote_exec_capable,
+        browse::remote_mkdir,
+        browse::remote_delete,
+        browse::remote_trash_check,
+        browse::remote_trash_list,
+        browse::remote_trash_restore,
+        browse::remote_trash_purge,
+        browse::downloads_start,
+        browse::downloads_cancel,
+        browse::downloads_dismiss,
+        browse::downloads_list,
+        browse::clipboard_set,
+        browse::clipboard_get,
+        browse::clipboard_clear,
+        browse::local_exists,
+        browse::local_stat,
+        browse::local_clear_folder,
+        browse::ssh_forget_host_key,
     ];
 
     let app = tauri::Builder::default()
@@ -81,6 +105,10 @@ pub fn run() {
             app.manage(store);
             app.manage(shell::LogState::open(user_data.as_deref().ok()));
             app.manage(shell::ActivityState::open(user_data.as_deref().ok()));
+            // The download manager spawns its jobs on the runtime it is made in.
+            let handle = app.handle().clone();
+            let browse = tauri::async_runtime::block_on(async move { browse::BrowseState::new(&handle) });
+            app.manage(browse);
 
             let args: Vec<String> = std::env::args().skip(1).collect();
             let start_hidden = starts_hidden(&args);

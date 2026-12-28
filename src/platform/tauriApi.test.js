@@ -117,11 +117,19 @@ describe('not-ported errors', () => {
     const { api, onNotPorted } = makeApi({ invoke })
     vi.spyOn(console, 'warn').mockImplementation(() => {})
     await expect(api.watcher.list()).resolves.toEqual({})
-    await expect(api.clipboard.get()).resolves.toBeNull()
+    await expect(api.queue.stats()).resolves.toEqual({ lifetimeCompleted: 0 })
     await expect(api.queue.list()).resolves.toEqual([])
     expect(onNotPorted).not.toHaveBeenCalled()
     await expect(api.queue.pause()).rejects.toMatchObject({ code: NOT_PORTED })
     expect(onNotPorted).toHaveBeenCalledTimes(1)
+  })
+
+  it('no longer defaults the reads the backend now serves', async () => {
+    const invoke = vi.fn().mockImplementation((command) => Promise.reject(notPorted(command)))
+    const { api, onNotPorted } = makeApi({ invoke })
+    await expect(api.clipboard.get()).rejects.toMatchObject({ code: NOT_PORTED })
+    await expect(api.downloads.list()).rejects.toMatchObject({ code: NOT_PORTED })
+    expect(onNotPorted).toHaveBeenCalledTimes(2)
   })
 })
 

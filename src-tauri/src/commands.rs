@@ -5,6 +5,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, State, WebviewWindow};
 
+use crate::browse::BrowseState;
 use crate::config::{Config, ConfigError, ElectronPaths, OsCrypt};
 use crate::desktop::activity::{reveal_target, tail_count};
 use crate::desktop::clock::{Clock, SystemClock};
@@ -13,6 +14,7 @@ use crate::desktop::renderer_log::format_renderer_log;
 use crate::desktop::system::{fetchable_url, normalize_system_accent};
 use crate::desktop::tray::{tray_command_effects, TrayCommand};
 use crate::shell::{self, ActivityState, LogState, OkReply};
+use crate::remote::clipboard::{should_clear_clipboard_for_connections_change, ClipboardStore};
 
 /// Command names with a real implementation. Anything else the renderer
 /// invokes is answered with `not_ported`.
@@ -40,6 +42,29 @@ pub const PORTED: &[&str] = &[
     "tray_open_connection",
     "system_accent_color",
     "url_fetch",
+    "remote_list",
+    "remote_tree",
+    "remote_entry_info",
+    "remote_move",
+    "remote_copy",
+    "remote_exec_capable",
+    "remote_mkdir",
+    "remote_delete",
+    "remote_trash_check",
+    "remote_trash_list",
+    "remote_trash_restore",
+    "remote_trash_purge",
+    "downloads_start",
+    "downloads_cancel",
+    "downloads_dismiss",
+    "downloads_list",
+    "clipboard_set",
+    "clipboard_get",
+    "clipboard_clear",
+    "local_exists",
+    "local_stat",
+    "local_clear_folder",
+    "ssh_forget_host_key",
 ];
 
 #[derive(Debug, Serialize)]
@@ -152,7 +177,7 @@ impl ConfigStore {
         .map_err(|error| error.message)
     }
 
-    fn with<T>(&self, action: impl FnOnce(&mut Config) -> Result<T, CommandError>) -> Result<T, CommandError> {
+    pub(crate) fn with<T>(&self, action: impl FnOnce(&mut Config) -> Result<T, CommandError>) -> Result<T, CommandError> {
         let mut guard = self.state.lock().map_err(|_| CommandError {
             code: "CONFIG_UNAVAILABLE",
             message: "The settings store is unavailable after an internal error.".to_string(),
@@ -161,6 +186,36 @@ impl ConfigStore {
             Ok(config) => action(config),
             Err(reason) => Err(CommandError { code: "CONFIG_UNAVAILABLE", message: reason.clone() }),
         }
+    }
+}
+
+impl ConfigStore {
+    /// The connection record with this id, passwords decrypted, or `None`.
+    pub(crate) fn connection(&self, connection_id: &str) -> Result<Option<Value>, CommandError> {
+        self.with(|config| {
+            Ok(config.get("connections").and_then(|connections| {
+                connections
+                    .as_array()?
+                    .iter()
+                    .find(|record| record.get("id").and_then(Value::as_str) == Some(connection_id))
+                    .cloned()
+            }))
+        })
+    }
+}
+
+/// Before a `connections` write: a cut/copy pointer only means anything while
+/// the connection it targets still resolves to the same host, user and root,
+/// so an edit or a deletion that changes that empties the clipboard.
+pub fn clear_clipboard_for_config_write(config: &Config, clipboard: &ClipboardStore, args: &[Value]) {
+    let Some(Value::String(key)) = args.first() else { return };
+    if key.split('.').next() != Some("connections") {
+        return;
+    }
+    let old = config.get("connections").unwrap_or(Value::Null);
+    let new = args.get(1).unwrap_or(&Value::Null);
+    if should_clear_clipboard_for_connections_change(clipboard.get().as_ref(), &old, new) {
+        clipboard.clear();
     }
 }
 
@@ -209,8 +264,15 @@ pub fn config_get(args: Vec<Value>, store: State<'_, ConfigStore>) -> Result<Val
 }
 
 #[tauri::command]
-pub fn config_set(args: Vec<Value>, store: State<'_, ConfigStore>) -> Result<Value, CommandError> {
-    store.with(|config| config_set_reply(config, args))
+pub fn config_set(
+    args: Vec<Value>,
+    store: State<'_, ConfigStore>,
+    browse: State<'_, BrowseState>,
+) -> Result<Value, CommandError> {
+    store.with(|config| {
+        clear_clipboard_for_config_write(config, &browse.clipboard, &args);
+        config_set_reply(config, args)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -408,6 +470,54 @@ mod tests {
         "browse": { "cacheMode": "tree" },
         "connections": [ { "id": "c1", "type": "sftp", "sftp": { "host": "nas.local", "password": "plain-secret" } } ]
     }"#;
+
+    #[test]
+    fn a_connection_is_found_by_id_with_its_password_decrypted() {
+        let (_dir, _path, store) = store_with(ONE_CONNECTION);
+        let record = store.connection("c1").unwrap().unwrap();
+        assert_eq!(record["sftp"]["password"], "plain-secret");
+        assert!(store.connection("missing").unwrap().is_none());
+    }
+
+    fn clipboard_on_c1() -> ClipboardStore {
+        let clipboard = ClipboardStore::new();
+        clipboard.set(crate::remote::clipboard::ClipboardMode::Cut, "c1", &["/mnt/user/media/a".to_string()]);
+        clipboard
+    }
+
+    #[test]
+    fn a_connections_write_that_moves_the_host_clears_the_clipboard() {
+        let (_dir, _path, store) = store_with(ONE_CONNECTION);
+        let clipboard = clipboard_on_c1();
+        let args = vec![
+            json!("connections"),
+            json!([{ "id": "c1", "type": "sftp", "sftp": { "host": "other.local", "password": "plain-secret" } }]),
+        ];
+        store.with(|config| {
+            clear_clipboard_for_config_write(config, &clipboard, &args);
+            Ok(())
+        })
+        .unwrap();
+        assert!(clipboard.get().is_none());
+    }
+
+    #[test]
+    fn a_rename_or_another_key_keeps_the_clipboard() {
+        let (_dir, _path, store) = store_with(ONE_CONNECTION);
+        let clipboard = clipboard_on_c1();
+        let rename = vec![
+            json!("connections"),
+            json!([{ "id": "c1", "name": "Atlas", "type": "sftp", "sftp": { "host": "nas.local", "password": "x" } }]),
+        ];
+        let other = vec![json!("browse"), json!({ "cacheMode": "off" })];
+        store.with(|config| {
+            clear_clipboard_for_config_write(config, &clipboard, &rename);
+            clear_clipboard_for_config_write(config, &clipboard, &other);
+            Ok(())
+        })
+        .unwrap();
+        assert!(clipboard.get().is_some());
+    }
 
     #[test]
     fn not_ported_error_is_structured() {
