@@ -6,6 +6,8 @@ import {
 import Tooltip from '../components/ui/Tooltip'
 import styles from './QueueView.module.css'
 import { formatSize } from '../utils/format'
+import { throttle } from '../utils/throttle'
+import { QUEUE_REFRESH_MS } from '../hooks/useQueueChanges'
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -173,11 +175,14 @@ export default function QueueView({ connections = [], onBrowsePath, onNavigateLo
 
   useEffect(() => {
     refresh()
+    // A watcher queueing a folder sends one 'added' per file; one re-read per
+    // interval keeps up without serialising the whole queue each time.
+    const refreshSoon = throttle(refresh, QUEUE_REFRESH_MS)
 
     const unsubUpdated = window.winraid?.queue.onUpdated((payload) => {
       switch (payload.type) {
         case 'added':
-          refresh()
+          refreshSoon()
           break
         case 'updated':
           if (payload.job) {
@@ -194,12 +199,12 @@ export default function QueueView({ connections = [], onBrowsePath, onNavigateLo
           setJobs((prev) => prev.filter((j) => j.id !== payload.jobId))
           break
         case 'cleared':
-          refresh()
+          refreshSoon()
           break
         default:
           // Any payload type this view does not special-case (retry, stats,
           // future additions) converges by refetching instead of drifting.
-          refresh()
+          refreshSoon()
           break
       }
     })
@@ -220,6 +225,7 @@ export default function QueueView({ connections = [], onBrowsePath, onNavigateLo
     return () => {
       unsubUpdated?.()
       unsubProgress?.()
+      refreshSoon.cancel()
     }
   }, [refresh])
 

@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import { Pause, Play, CheckCircle } from 'lucide-react'
 import ActivityEntry from '../components/ActivityEntry'
+import { useQueueChanges } from '../hooks/useQueueChanges'
 import { formatSize } from '../utils/format'
 import styles from './DashboardView.module.css'
 
@@ -51,7 +52,6 @@ export default function DashboardView({
   useEffect(() => {
     refreshJobs()
 
-    const unsubUpdated  = window.winraid?.queue.onUpdated(() => refreshJobs())
     const unsubProgress = window.winraid?.queue.onProgress(({ jobId, percent }) => {
       setJobs((prev) =>
         prev.map((j) => {
@@ -66,10 +66,11 @@ export default function DashboardView({
     })
 
     return () => {
-      unsubUpdated?.()
       unsubProgress?.()
     }
   }, [refreshJobs])
+
+  useQueueChanges(refreshJobs)
 
   const displayConns = connections ?? []
 

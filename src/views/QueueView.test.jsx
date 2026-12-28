@@ -144,6 +144,22 @@ describe('QueueView', () => {
     expect(screen.getByText('3 transferring · 1 waiting')).toBeInTheDocument()
   })
 
+  it('re-reads the queue once per interval while a watcher queues a burst of files', async () => {
+    let updatedCb
+    window.winraid.queue.onUpdated = vi.fn((cb) => { updatedCb = cb; return () => {} })
+    window.winraid.queue.list.mockResolvedValue([makeJob({ id: 'j0' })])
+
+    render(<QueueView connections={TEST_CONNECTIONS} />)
+    await screen.findByText('test.mp4')
+    const readsAfterMount = window.winraid.queue.list.mock.calls.length
+
+    act(() => { for (let index = 0; index < 200; index++) updatedCb({ type: 'added', jobId: `j${index}` }) })
+    expect(window.winraid.queue.list.mock.calls.length).toBe(readsAfterMount + 1)
+
+    await act(() => new Promise((resolve) => setTimeout(resolve, 300)))
+    expect(window.winraid.queue.list.mock.calls.length).toBe(readsAfterMount + 2)
+  })
+
   it('shows retry and remove buttons only for ERROR jobs', async () => {
     window.winraid.queue.list.mockResolvedValue([
       makeJob({ id: 'j1', filename: 'good.mp4', status: 'DONE' }),
