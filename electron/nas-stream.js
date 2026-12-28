@@ -23,12 +23,25 @@ const MIME_BY_EXT = {
   webp: 'image/webp',
   svg:  'image/svg+xml',
   bmp:  'image/bmp',
+  avif: 'image/avif',
+  heic: 'image/heic',
+  heif: 'image/heif',
+  ico:  'image/x-icon',
+  tif:  'image/tiff',
+  tiff: 'image/tiff',
   // Video
   mp4:  'video/mp4',
   m4v:  'video/mp4',
   webm: 'video/webm',
   mov:  'video/quicktime',
   mkv:  'video/x-matroska',
+  avi:  'video/x-msvideo',
+  wmv:  'video/x-ms-wmv',
+  flv:  'video/x-flv',
+  mpg:  'video/mpeg',
+  mpeg: 'video/mpeg',
+  ogv:  'video/ogg',
+  '3gp': 'video/3gpp',
   // Audio
   mp3:  'audio/mpeg',
   flac: 'audio/flac',
@@ -37,12 +50,26 @@ const MIME_BY_EXT = {
   ogg:  'audio/ogg',
   m4a:  'audio/mp4',
   opus: 'audio/ogg; codecs=opus',
+  oga:  'audio/ogg',
+  weba: 'audio/webm',
+  wma:  'audio/x-ms-wma',
+  aif:  'audio/aiff',
+  aiff: 'audio/aiff',
+  mka:  'audio/x-matroska',
   // Documents
   pdf:  'application/pdf',
   // Text / code
   txt:  'text/plain; charset=utf-8',
   json: 'application/json',
   xml:  'application/xml',
+  md:   'text/plain; charset=utf-8',
+  log:  'text/plain; charset=utf-8',
+  csv:  'text/csv; charset=utf-8',
+  yml:  'text/plain; charset=utf-8',
+  yaml: 'text/plain; charset=utf-8',
+  ini:  'text/plain; charset=utf-8',
+  conf: 'text/plain; charset=utf-8',
+  toml: 'text/plain; charset=utf-8',
 }
 
 export function mimeForPath(filePath) {
@@ -52,16 +79,34 @@ export function mimeForPath(filePath) {
   return MIME_BY_EXT[ext] ?? 'application/octet-stream'
 }
 
-// Parse a Range header value like "bytes=0-1023".
-// Returns { start, end } or null if the header is absent or unparseable.
+// Decides a Range header against a file of fileSize bytes (RFC 9110 14.2):
+//   { type: 'partial', start, end }  a satisfiable single range, end clamped
+//   { type: 'unsatisfiable' }        a well-formed range that misses the file
+//   { type: 'whole' }                no usable range: absent, another unit,
+//                                    a syntax error or several ranges. A
+//                                    server may ignore a Range it cannot
+//                                    serve, and does.
 export function parseRange(rangeHeader, fileSize) {
-  if (!rangeHeader) return null
-  const m = rangeHeader.match(/^bytes=(\d*)-(\d*)$/)
-  if (!m) return null
-  const start = m[1] ? parseInt(m[1], 10) : 0
-  const end   = m[2] ? parseInt(m[2], 10) : fileSize - 1
-  if (isNaN(start) || isNaN(end) || start > end || end >= fileSize) return null
-  return { start, end }
+  const whole = { type: 'whole' }
+  const header = typeof rangeHeader === 'string' ? rangeHeader.trim() : ''
+  if (!header) return whole
+  const match = header.match(/^bytes=(\d*)-(\d*)$/i)
+  if (!match) return whole
+  const [, first, last] = match
+  if (!first && !last) return whole
+
+  if (!first) {
+    // Suffix range: the last N bytes.
+    const suffixLength = Number(last)
+    if (suffixLength === 0 || fileSize === 0) return { type: 'unsatisfiable' }
+    return { type: 'partial', start: Math.max(0, fileSize - suffixLength), end: fileSize - 1 }
+  }
+
+  const start = Number(first)
+  if (last && Number(last) < start) return whole
+  if (start >= fileSize) return { type: 'unsatisfiable' }
+  const end = last ? Math.min(Number(last), fileSize - 1) : fileSize - 1
+  return { type: 'partial', start, end }
 }
 
 // The `v` query param carries the remote file's modified time (ms since
@@ -71,7 +116,8 @@ export function parseRange(rangeHeader, fileSize) {
 // "no freshness signal" by decideCacheAction, never as a pass.
 export function parseRequestedModified(url) {
   const raw = url.searchParams.get('v')
-  if (raw === null) return null
+  // An empty or non-decimal value must not read as 0 (Number('') is 0).
+  if (raw === null || !/^\d+(\.\d+)?$/.test(raw)) return null
   const parsed = Number(raw)
   return Number.isFinite(parsed) ? parsed : null
 }
@@ -186,7 +232,12 @@ export function createNasStreamServer({ poolGet, poolTouch, thumbsDir, toThumbna
       const url = new URL(request.url)
       // hostname is the connectionId; pathname is the remote file path
       const connId     = url.hostname
-      const remotePath = decodeURIComponent(url.pathname)
+      let remotePath
+      try {
+        remotePath = decodeURIComponent(url.pathname)
+      } catch {
+        return new Response('Bad Request', { status: 400 })
+      }
 
       if (!connId || !validateRemotePath(remotePath)) {
         return new Response('Bad Request', { status: 400 })
@@ -210,38 +261,38 @@ export function createNasStreamServer({ poolGet, poolTouch, thumbsDir, toThumbna
       const thumbPath   = thumbCachePath(thumbsDir, connId, remotePath)
       const fullPath    = fullCachePath(thumbsDir, connId, remotePath)
 
-      // Range request — stat first to validate bounds and build Content-Range
+      // Range request — stat first to validate bounds and build Content-Range.
+      // A Range the server cannot use is ignored and the file served whole.
       if (rangeHeader) {
-        const attrs = await new Promise((res, rej) =>
-          sftp.stat(remotePath, (err, a) => err ? rej(err) : res(a))
-        ).catch(() => null)
-
+        const attrs = await statRemote(sftp, remotePath)
         if (!attrs) return new Response('File not found', { status: 404 })
 
         const fileSize = attrs.size ?? 0
         const range    = parseRange(rangeHeader, fileSize)
-        if (!range) {
+        if (range.type === 'unsatisfiable') {
           return new Response('Range Not Satisfiable', {
             status: 416,
             headers: { 'Content-Range': `bytes */${fileSize}` },
           })
         }
-        const { start, end } = range
-        const chunkSize = end - start + 1
+        if (range.type === 'partial') {
+          const { start, end } = range
+          const chunkSize = end - start + 1
 
-        const stream = sftp.createReadStream(remotePath, { start, end })
-        const body   = nodeStreamToReadable(stream)
+          const stream = sftp.createReadStream(remotePath, { start, end })
+          const body   = nodeStreamToReadable(stream)
 
-        return new Response(body, {
-          status: 206,
-          headers: {
-            'Content-Type':   mime,
-            'Content-Length': String(chunkSize),
-            'Content-Range':  `bytes ${start}-${end}/${fileSize}`,
-            'Accept-Ranges':  'bytes',
-            'Cache-Control':  CACHE,
-          },
-        })
+          return new Response(body, {
+            status: 206,
+            headers: {
+              'Content-Type':   mime,
+              'Content-Length': String(chunkSize),
+              'Content-Range':  `bytes ${start}-${end}/${fileSize}`,
+              'Accept-Ranges':  'bytes',
+              'Cache-Control':  CACHE,
+            },
+          })
+        }
       }
 
       // No Range + image thumbnail — serve from disk cache (resize on first hit)
@@ -397,6 +448,12 @@ export function createNasStreamServer({ poolGet, poolTouch, thumbsDir, toThumbna
       return new Response('Internal Server Error', { status: 500 })
     }
   }
+}
+
+function statRemote(sftp, remotePath) {
+  return new Promise((resolve, reject) =>
+    sftp.stat(remotePath, (err, attrs) => (err ? reject(err) : resolve(attrs)))
+  ).catch(() => null)
 }
 
 function safeHost(rawUrl) {
