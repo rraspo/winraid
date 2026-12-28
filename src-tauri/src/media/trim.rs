@@ -9,8 +9,17 @@
 //! to the plain keyframe-snapped cut instead of leaving the user with
 //! nothing.
 
-use super::ffmpeg::Encoder;
-use super::ffmpeg_host::{FfmpegHost, LogFn};
+use std::ops::ControlFlow;
+
+use crate::desktop::logger::LogLevel;
+
+use super::ffmpeg::{
+    audio_codec_args, audio_trim_args, concat_args, encoder_for_codec, frame_probe_args, keyframe_probe_args,
+    parse_audio_codec, parse_ffmpeg_probe, parse_keyframe_times, parse_rotation, parse_video_stream_info,
+    reencode_args, stderr_tail, stream_probe_args, supports_display_rotation, tail_segment_args, trim_args, Encoder,
+    ReencodeJob, Rotation, HEAD_SEAM_MARGIN, KEYFRAME_SEEK_NUDGE,
+};
+use super::ffmpeg_host::{FfmpegHost, FfmpegRun, LogFn, RunnerError};
 
 /// How far a cut point may sit from a keyframe and still count as on it (10
 /// ms, under half a frame at 60 fps).
@@ -22,8 +31,9 @@ pub const KEYFRAME_WINDOW: f64 = 30.0;
 
 /// Audio extensions (`isAudioFile`): mp3, flac, wav, aac, ogg, m4a, opus,
 /// case-insensitive, by the last `.` of the path.
-pub fn is_audio_path(_path: &str) -> bool {
-    todo!("recognise audio files")
+pub fn is_audio_path(path: &str) -> bool {
+    let Some((_, extension)) = path.rsplit_once('.') else { return false };
+    matches!(extension.to_ascii_lowercase().as_str(), "mp3" | "flac" | "wav" | "aac" | "ogg" | "m4a" | "opus")
 }
 
 /// How a cut is made.
@@ -45,8 +55,17 @@ pub enum TrimPlan {
 /// - else the first keyframe strictly inside `(start + tolerance, end -
 ///   tolerance)`: `Smart { split_at }`;
 /// - else `Reencode`.
-pub fn plan_trim(_start: f64, _end: f64, _keyframes: &[f64], _encoder: Option<Encoder>, _tolerance: f64) -> TrimPlan {
-    todo!("plan the trim")
+pub fn plan_trim(start: f64, end: f64, keyframes: &[f64], encoder: Option<Encoder>, tolerance: f64) -> TrimPlan {
+    if let Some(on_keyframe) = keyframes.iter().find(|time| (**time - start).abs() <= tolerance) {
+        return TrimPlan::Copy { at: Some(*on_keyframe) };
+    }
+    if encoder.is_none() {
+        return TrimPlan::Copy { at: None };
+    }
+    match keyframes.iter().find(|time| **time > start + tolerance && **time < end - tolerance) {
+        Some(split_at) => TrimPlan::Smart { split_at: *split_at },
+        None => TrimPlan::Reencode,
+    }
 }
 
 /// The cut moved onto frames the preview showed: the start becomes the last
@@ -54,8 +73,15 @@ pub fn plan_trim(_start: f64, _end: f64, _keyframes: &[f64], _encoder: Option<En
 /// frame at or before `end` and the next frame (ffmpeg keeps a frame that
 /// starts exactly on the end time, so the end sits half a frame clear of
 /// both). A time no probed frame brackets is kept as given.
-pub fn snap_cut_to_frames(_start: f64, _end: f64, _start_frames: &[f64], _end_frames: &[f64]) -> (f64, f64) {
-    todo!("snap the cut to frames")
+pub fn snap_cut_to_frames(start: f64, end: f64, start_frames: &[f64], end_frames: &[f64]) -> (f64, f64) {
+    let shown_at_start = start_frames.iter().rfind(|time| **time <= start).copied();
+    let shown_at_end = end_frames.iter().rfind(|time| **time <= end).copied();
+    let after_end = end_frames.iter().find(|time| **time > end).copied();
+    let snapped_end = match (shown_at_end, after_end) {
+        (Some(shown), Some(after)) => (shown + after) / 2.0,
+        _ => end,
+    };
+    (shown_at_start.unwrap_or(start), snapped_end)
 }
 
 /// A sibling of `path` with `suffix` before the extension (and the extension
@@ -64,8 +90,12 @@ pub fn snap_cut_to_frames(_start: f64, _end: f64, _start_frames: &[f64], _end_fr
 /// separator: `/v/.winraid-trim-1234` + `-head` + `.ts` is
 /// `/v/.winraid-trim-1234-head.ts`. A dot in a folder name is never one
 /// either, and `\` separates folders as well as `/`.
-pub fn sibling_path(_path: &str, _suffix: &str, _ext: Option<&str>) -> String {
-    todo!("name a sibling file")
+pub fn sibling_path(path: &str, suffix: &str, ext: Option<&str>) -> String {
+    let separator_end = path.rfind(['/', '\\']).map_or(0, |index| index + 1);
+    let extension_at = path.rfind('.').filter(|dot| *dot > separator_end);
+    let stem = extension_at.map_or(path, |dot| &path[..dot]);
+    let extension = ext.unwrap_or_else(|| extension_at.map_or("", |dot| &path[dot..]));
+    format!("{stem}{suffix}{extension}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,10 +182,282 @@ pub type FractionSink<'a> = &'a mut (dyn FnMut(f64) -> std::ops::ControlFlow<()>
 /// sink is [`EditFailure::Canceled`] at once: no degrading, the segment files
 /// removed, no further run.
 pub async fn run_trim<H: FfmpegHost>(
-    _host: &H,
-    _job: TrimJob<'_>,
-    _log: LogFn<'_>,
-    _on_fraction: FractionSink<'_>,
+    host: &H,
+    job: TrimJob<'_>,
+    log: LogFn<'_>,
+    on_fraction: FractionSink<'_>,
 ) -> Result<TrimOutcome, EditFailure> {
-    todo!("run the trim")
+    let mut reporter = Reporter { sink: on_fraction, last: 0.0 };
+    if is_audio_path(job.input) {
+        return run_audio_trim(host, &job, log, &mut reporter).await;
+    }
+
+    let (start, end) = snap_to_shown_frames(host, &job, log).await?;
+    let cut = Cut { host, input: job.input, output: job.output, start, end };
+
+    let probed = match probe_for_plan(host, &job, start, end).await {
+        Ok(probed) => probed,
+        Err(Probe::Canceled) => return Err(EditFailure::Canceled),
+        Err(Probe::Failed(message)) => {
+            log(LogLevel::Warn, &format!("Keyframe probe failed, cutting on the nearest keyframe instead: {message}"));
+            cut.copy(None, &mut reporter).await?;
+            return Ok(TrimOutcome { mode: TrimMode::Copy, degraded: true });
+        }
+    };
+
+    match probed.plan {
+        TrimPlan::Copy { at } => {
+            cut.copy(at, &mut reporter).await?;
+            Ok(TrimOutcome { mode: TrimMode::Copy, degraded: false })
+        }
+        TrimPlan::Reencode => {
+            log(LogLevel::Info, &format!("No keyframe inside the selection - re-encoding {:.2}s", end - start));
+            let Some(encoder) = probed.encoder else { return Err(EditFailure::Failed("No encoder for this video".to_string())) };
+            let args = reencode_args(&ReencodeJob {
+                input: job.input,
+                output: job.output,
+                start,
+                end,
+                encoder,
+                pix_fmt: probed.pix_fmt.as_deref(),
+                rotation: probed.rotation,
+                segment: false,
+            });
+            match run_cut(host, &args, Span { offset: 0.0, length: end - start, total: end - start }, &mut reporter).await {
+                Step::Done => Ok(TrimOutcome { mode: TrimMode::Reencode, degraded: false }),
+                Step::Canceled => Err(EditFailure::Canceled),
+                Step::Failed(reason) => cut.degrade(&reason, log, &mut reporter).await,
+            }
+        }
+        TrimPlan::Smart { split_at } => {
+            let Some(encoder) = probed.encoder else { return Err(EditFailure::Failed("No encoder for this video".to_string())) };
+            let head_path = sibling_path(job.output, "-head", Some(".ts"));
+            let tail_path = sibling_path(job.output, "-tail", Some(".ts"));
+            let segments = SmartCut { split_at, encoder, pix_fmt: probed.pix_fmt.as_deref(), rotation: probed.rotation };
+            let joined = cut.smart(&segments, &head_path, &tail_path, &mut reporter).await;
+            host.remove_file(&head_path).await;
+            host.remove_file(&tail_path).await;
+            match joined {
+                Step::Done => Ok(TrimOutcome { mode: TrimMode::Smart, degraded: false }),
+                Step::Canceled => Err(EditFailure::Canceled),
+                Step::Failed(reason) => cut.degrade(&reason, log, &mut reporter).await,
+            }
+        }
+    }
+}
+
+/// The result of one ffmpeg run that made part of the output.
+enum Step {
+    Done,
+    /// Exited non-zero or could not run; carries what the user is shown.
+    Failed(String),
+    Canceled,
+}
+
+enum Probe {
+    Canceled,
+    Failed(String),
+}
+
+/// Maps ffmpeg's seconds into the edit's overall fraction, never backwards.
+struct Reporter<'a> {
+    sink: FractionSink<'a>,
+    last: f64,
+}
+
+impl Reporter<'_> {
+    fn report(&mut self, fraction: f64) -> ControlFlow<()> {
+        self.last = fraction.clamp(0.0, 1.0).max(self.last);
+        (self.sink)(self.last)
+    }
+}
+
+/// Where one run sits in the edit: it covers `length` seconds of `total`,
+/// after `offset` seconds already done.
+#[derive(Clone, Copy)]
+struct Span {
+    offset: f64,
+    length: f64,
+    total: f64,
+}
+
+async fn run_cut<H: FfmpegHost>(host: &H, args: &[String], span: Span, reporter: &mut Reporter<'_>) -> Step {
+    let mut on_progress = |seconds: f64| {
+        let done = span.offset + seconds.clamp(0.0, span.length);
+        reporter.report(if span.total > 0.0 { done / span.total } else { 1.0 })
+    };
+    match host.run(args, &mut on_progress).await {
+        Ok(FfmpegRun { code: 0, .. }) => Step::Done,
+        Ok(run) => Step::Failed(failure_text(&run)),
+        Err(RunnerError::Canceled) => Step::Canceled,
+        Err(RunnerError::Failed(message)) => Step::Failed(message),
+    }
+}
+
+fn failure_text(run: &FfmpegRun) -> String {
+    let tail = stderr_tail(&run.stderr);
+    if tail.is_empty() {
+        format!("ffmpeg exited {}", run.code)
+    } else {
+        tail
+    }
+}
+
+fn into_result(step: Step) -> Result<(), EditFailure> {
+    match step {
+        Step::Done => Ok(()),
+        Step::Failed(message) => Err(EditFailure::Failed(message)),
+        Step::Canceled => Err(EditFailure::Canceled),
+    }
+}
+
+/// A probe: its stderr is what matters, not its exit code (a bare `-i` exits
+/// non-zero).
+async fn probe<H: FfmpegHost>(host: &H, args: &[String]) -> Result<FfmpegRun, Probe> {
+    match host.run(args, &mut |_| ControlFlow::Continue(())).await {
+        Ok(run) => Ok(run),
+        Err(RunnerError::Canceled) => Err(Probe::Canceled),
+        Err(RunnerError::Failed(message)) => Err(Probe::Failed(message)),
+    }
+}
+
+/// The cut moved onto the frames the preview showed. A frame probe that
+/// cannot run keeps the requested times.
+async fn snap_to_shown_frames<H: FfmpegHost>(
+    host: &H,
+    job: &TrimJob<'_>,
+    log: LogFn<'_>,
+) -> Result<(f64, f64), EditFailure> {
+    let frames_at = |at: f64| async move {
+        probe(host, &frame_probe_args(job.input, at)).await.map(|run| parse_keyframe_times(&run.stderr))
+    };
+    let start_frames = match frames_at(job.start).await {
+        Ok(frames) => frames,
+        Err(Probe::Canceled) => return Err(EditFailure::Canceled),
+        Err(Probe::Failed(message)) => return Ok(frame_probe_failed(log, &message, job)),
+    };
+    let end_frames = match frames_at(job.end).await {
+        Ok(frames) => frames,
+        Err(Probe::Canceled) => return Err(EditFailure::Canceled),
+        Err(Probe::Failed(message)) => return Ok(frame_probe_failed(log, &message, job)),
+    };
+    Ok(snap_cut_to_frames(job.start, job.end, &start_frames, &end_frames))
+}
+
+fn frame_probe_failed(log: LogFn<'_>, message: &str, job: &TrimJob<'_>) -> (f64, f64) {
+    log(LogLevel::Warn, &format!("Frame probe failed, cutting at the requested times: {message}"));
+    (job.start, job.end)
+}
+
+struct Probed {
+    plan: TrimPlan,
+    encoder: Option<Encoder>,
+    pix_fmt: Option<String>,
+    rotation: Rotation,
+}
+
+/// The stream probe, then the keyframe probe, then the plan.
+async fn probe_for_plan<H: FfmpegHost>(host: &H, job: &TrimJob<'_>, start: f64, end: f64) -> Result<Probed, Probe> {
+    let streams = probe(host, &stream_probe_args(job.input)).await?;
+    let info = parse_video_stream_info(&streams.stderr);
+    let encoder = encoder_for_codec(info.codec.as_deref());
+    let rotation = Rotation {
+        degrees: parse_rotation(&streams.stderr),
+        modern: supports_display_rotation(parse_ffmpeg_probe(&streams.stderr).version.as_deref()),
+    };
+    let window = (end - start).min(KEYFRAME_WINDOW);
+    let keyframes = probe(host, &keyframe_probe_args(job.input, start, window)).await?;
+    let plan = plan_trim(start, end, &parse_keyframe_times(&keyframes.stderr), encoder, KEYFRAME_TOLERANCE);
+    Ok(Probed { plan, encoder, pix_fmt: info.pix_fmt, rotation })
+}
+
+/// One snapped cut of one input into one output.
+struct Cut<'a, H: FfmpegHost> {
+    host: &'a H,
+    input: &'a str,
+    output: &'a str,
+    start: f64,
+    end: f64,
+}
+
+struct SmartCut<'a> {
+    split_at: f64,
+    encoder: Encoder,
+    pix_fmt: Option<&'a str>,
+    rotation: Rotation,
+}
+
+impl<H: FfmpegHost> Cut<'_, H> {
+    /// The plain stream copy. `keyframe`, when the cut starts on one, is where
+    /// the copy begins exactly.
+    async fn copy(&self, keyframe: Option<f64>, reporter: &mut Reporter<'_>) -> Result<(), EditFailure> {
+        let seek = keyframe.map_or(self.start, |at| at + KEYFRAME_SEEK_NUDGE);
+        let duration = self.end - keyframe.unwrap_or(self.start);
+        let args = trim_args(self.input, self.output, seek, duration);
+        into_result(run_cut(self.host, &args, Span { offset: 0.0, length: duration, total: duration }, reporter).await)
+    }
+
+    /// Gives up the exact cut: a copy from the snapped start.
+    async fn degrade(&self, reason: &str, log: LogFn<'_>, reporter: &mut Reporter<'_>) -> Result<TrimOutcome, EditFailure> {
+        log(LogLevel::Warn, &format!("Exact cut unavailable, cutting on the nearest keyframe instead: {reason}"));
+        self.copy(None, reporter).await?;
+        Ok(TrimOutcome { mode: TrimMode::Copy, degraded: true })
+    }
+
+    /// Head re-encoded, tail copied, both glued through MPEG-TS.
+    async fn smart(&self, smart: &SmartCut<'_>, head_path: &str, tail_path: &str, reporter: &mut Reporter<'_>) -> Step {
+        let head_end = smart.split_at - HEAD_SEAM_MARGIN;
+        let head_length = head_end - self.start;
+        let tail_length = self.end - smart.split_at;
+        let total = head_length + tail_length;
+
+        let head = reencode_args(&ReencodeJob {
+            input: self.input,
+            output: head_path,
+            start: self.start,
+            end: head_end,
+            encoder: smart.encoder,
+            pix_fmt: smart.pix_fmt,
+            rotation: smart.rotation,
+            segment: true,
+        });
+        match run_cut(self.host, &head, Span { offset: 0.0, length: head_length, total }, reporter).await {
+            Step::Done => {}
+            other => return other,
+        }
+        let tail = tail_segment_args(self.input, tail_path, smart.split_at, tail_length, smart.split_at - self.start);
+        match run_cut(self.host, &tail, Span { offset: head_length, length: tail_length, total }, reporter).await {
+            Step::Done => {}
+            other => return other,
+        }
+        let joined = concat_args(&[head_path.to_string(), tail_path.to_string()], self.output, smart.rotation);
+        match self.host.run(&joined, &mut |_| ControlFlow::Continue(())).await {
+            Ok(FfmpegRun { code: 0, .. }) => Step::Done,
+            Ok(run) => Step::Failed(failure_text(&run)),
+            Err(RunnerError::Canceled) => Step::Canceled,
+            Err(RunnerError::Failed(message)) => Step::Failed(message),
+        }
+    }
+}
+
+/// Audio needs none of the video keyframe work: one probe picks the codec
+/// arguments, one run cuts.
+async fn run_audio_trim<H: FfmpegHost>(
+    host: &H,
+    job: &TrimJob<'_>,
+    log: LogFn<'_>,
+    reporter: &mut Reporter<'_>,
+) -> Result<TrimOutcome, EditFailure> {
+    let (codec_args, degraded) = match probe(host, &stream_probe_args(job.input)).await {
+        Ok(run) => (audio_codec_args(parse_audio_codec(&run.stderr).as_deref()), false),
+        Err(Probe::Canceled) => return Err(EditFailure::Canceled),
+        Err(Probe::Failed(message)) => {
+            log(LogLevel::Warn, &format!("Audio probe failed, stream-copying instead: {message}"));
+            (Vec::new(), true)
+        }
+    };
+    let duration = job.end - job.start;
+    let args = audio_trim_args(job.input, job.output, job.start, duration, &codec_args);
+    into_result(run_cut(host, &args, Span { offset: 0.0, length: duration, total: duration }, reporter).await)?;
+    Ok(TrimOutcome { mode: if codec_args.is_empty() { TrimMode::Copy } else { TrimMode::Reencode }, degraded })
 }

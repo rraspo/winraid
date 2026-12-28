@@ -16,8 +16,8 @@ pub const EXPOSED_HEADERS: &str = "Content-Range, Content-Length, Accept-Ranges,
 /// `Access-Control-Expose-Headers` ([`EXPOSED_HEADERS`]). Every other header,
 /// the status and the body are kept as they are, and a header already set is
 /// replaced, never duplicated.
-pub fn with_cors(_response: MediaResponse) -> MediaResponse {
-    todo!("add the CORS headers")
+pub fn with_cors(response: MediaResponse) -> MediaResponse {
+    response.with_header("Access-Control-Allow-Origin", "*").with_header("Access-Control-Expose-Headers", EXPOSED_HEADERS)
 }
 
 /// The answer to an `OPTIONS` preflight, produced without touching the NAS:
@@ -25,5 +25,9 @@ pub fn with_cors(_response: MediaResponse) -> MediaResponse {
 /// GET, HEAD`, `Access-Control-Allow-Headers: Range` and
 /// `Access-Control-Max-Age: 600`; empty body.
 pub fn preflight_response() -> MediaResponse {
-    todo!("answer a CORS preflight")
+    MediaResponse::new(204)
+        .with_header("Access-Control-Allow-Origin", "*")
+        .with_header("Access-Control-Allow-Methods", "GET, HEAD")
+        .with_header("Access-Control-Allow-Headers", "Range")
+        .with_header("Access-Control-Max-Age", "600")
 }

@@ -6,9 +6,11 @@
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::ffmpeg::FfmpegProbe;
+use serde_json::json;
+
+use super::ffmpeg::{FfmpegProbe, FFMPEG_WIN64_CANDIDATES};
 
 /// Where a local ffmpeg was found. Only a downloaded binary is the pinned
 /// build, so only its era is known without probing; a located or PATH one can
@@ -35,8 +37,8 @@ impl FfmpegSource {
 }
 
 /// `<data_dir>/ffmpeg/ffmpeg.exe`.
-pub fn downloaded_ffmpeg_path(_data_dir: &Path) -> PathBuf {
-    todo!("downloaded ffmpeg path")
+pub fn downloaded_ffmpeg_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("ffmpeg").join("ffmpeg.exe")
 }
 
 /// A binary to try and where it came from.
@@ -49,8 +51,17 @@ pub struct Candidate {
 /// The candidates in the order they are tried: the custom path (skipped when
 /// absent or empty), the downloaded copy, and the bare name `ffmpeg` (resolved
 /// through `PATH` when spawned).
-pub fn candidates(_data_dir: &Path, _custom_path: Option<&str>) -> Vec<Candidate> {
-    todo!("list the ffmpeg candidates")
+pub fn candidates(data_dir: &Path, custom_path: Option<&str>) -> Vec<Candidate> {
+    let mut list = Vec::new();
+    if let Some(custom) = custom_path.filter(|path| !path.trim().is_empty()) {
+        list.push(Candidate { path: custom.to_string(), source: FfmpegSource::Custom });
+    }
+    list.push(Candidate {
+        path: downloaded_ffmpeg_path(data_dir).to_string_lossy().into_owned(),
+        source: FfmpegSource::Downloaded,
+    });
+    list.push(Candidate { path: "ffmpeg".to_string(), source: FfmpegSource::Path });
+    list
 }
 
 /// Runs `<path> -version` and reads the answer. `available: false` when the
@@ -72,12 +83,21 @@ pub struct LocalFfmpeg {
 /// candidates are probed unconditionally (a missing custom file simply fails
 /// its probe). `None` when none works.
 pub async fn find_local_ffmpeg<P: BinaryProbe>(
-    _data_dir: &Path,
-    _custom_path: Option<&str>,
-    _probe: &P,
-    _exists: &(dyn Fn(&Path) -> bool + Send + Sync),
+    data_dir: &Path,
+    custom_path: Option<&str>,
+    probe: &P,
+    exists: &(dyn Fn(&Path) -> bool + Send + Sync),
 ) -> Option<LocalFfmpeg> {
-    todo!("find the local ffmpeg")
+    for candidate in candidates(data_dir, custom_path) {
+        if candidate.source == FfmpegSource::Downloaded && !exists(Path::new(&candidate.path)) {
+            continue;
+        }
+        let answer = probe.probe(&candidate.path).await;
+        if answer.available {
+            return Some(LocalFfmpeg { path: candidate.path, source: candidate.source, version: answer.version });
+        }
+    }
+    None
 }
 
 /// Fetches one URL into a file. Reports the fraction received (0 to 1, only
@@ -137,28 +157,119 @@ pub enum DownloadOutcome {
 /// - `on_progress` gets the fraction of the candidate being downloaded; a
 ///   failed candidate's bytes never carry over to the next.
 pub async fn download_ffmpeg<D: Downloader, E: Extractor, P: BinaryProbe>(
-    _data_dir: &Path,
-    _downloader: &D,
-    _extractor: &E,
-    _probe: &P,
-    _on_progress: &mut (dyn FnMut(f64) + Send),
-    _cancel: &AtomicBool,
+    data_dir: &Path,
+    downloader: &D,
+    extractor: &E,
+    probe: &P,
+    on_progress: &mut (dyn FnMut(f64) + Send),
+    cancel: &AtomicBool,
 ) -> DownloadOutcome {
-    todo!("download ffmpeg")
+    if cancel.load(Ordering::SeqCst) {
+        return DownloadOutcome::Canceled;
+    }
+    let folder = data_dir.join("ffmpeg");
+    if let Err(error) = std::fs::create_dir_all(&folder) {
+        return DownloadOutcome::Failed(error.to_string());
+    }
+    let archive = folder.join("download.zip");
+    let extracted = folder.join("extract");
+
+    let mut reasons: Vec<String> = Vec::new();
+    for url in FFMPEG_WIN64_CANDIDATES {
+        if cancel.load(Ordering::SeqCst) {
+            return DownloadOutcome::Canceled;
+        }
+        let attempt = try_candidate(url, data_dir, (&archive, &extracted), downloader, extractor, probe, on_progress, cancel).await;
+        let _ = std::fs::remove_file(&archive);
+        let _ = std::fs::remove_dir_all(&extracted);
+        match attempt {
+            Ok((path, version)) => return DownloadOutcome::Done { path, version, source: url.to_string() },
+            Err(Attempt::Canceled) => return DownloadOutcome::Canceled,
+            Err(Attempt::Failed(reason)) => reasons.push(format!("{url}: {reason}")),
+        }
+    }
+    DownloadOutcome::Failed(format!("Every ffmpeg download source failed:\n{}", reasons.join("\n")))
+}
+
+enum Attempt {
+    Canceled,
+    Failed(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_candidate<D: Downloader, E: Extractor, P: BinaryProbe>(
+    url: &str,
+    data_dir: &Path,
+    (archive, extracted): (&Path, &Path),
+    downloader: &D,
+    extractor: &E,
+    probe: &P,
+    on_progress: &mut (dyn FnMut(f64) + Send),
+    cancel: &AtomicBool,
+) -> Result<(PathBuf, Option<String>), Attempt> {
+    match downloader.fetch(url, archive, on_progress, cancel).await {
+        Ok(()) => {}
+        Err(FetchError::Canceled) => return Err(Attempt::Canceled),
+        Err(FetchError::Failed(message)) => return Err(Attempt::Failed(message)),
+    }
+    let _ = std::fs::remove_dir_all(extracted);
+    std::fs::create_dir_all(extracted).map_err(|error| Attempt::Failed(error.to_string()))?;
+    extractor
+        .extract(archive, extracted)
+        .await
+        .map_err(|_| Attempt::Failed("Could not extract the ffmpeg archive".to_string()))?;
+
+    let binary = find_binary(extracted)
+        .ok_or_else(|| Attempt::Failed("ffmpeg.exe not found in the downloaded archive".to_string()))?;
+    let target = downloaded_ffmpeg_path(data_dir);
+    let _ = std::fs::remove_file(&target);
+    if std::fs::rename(&binary, &target).is_err() {
+        std::fs::copy(&binary, &target).map_err(|error| Attempt::Failed(error.to_string()))?;
+    }
+    let answer = probe.probe(&target.to_string_lossy()).await;
+    if !answer.available {
+        let _ = std::fs::remove_file(&target);
+        return Err(Attempt::Failed("The downloaded ffmpeg did not run".to_string()));
+    }
+    Ok((target, answer.version))
+}
+
+/// The first folder directly under `extracted` that holds `bin/ffmpeg.exe`.
+fn find_binary(extracted: &Path) -> Option<PathBuf> {
+    let mut folders: Vec<PathBuf> = std::fs::read_dir(extracted)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    folders.sort();
+    folders.into_iter().map(|folder| folder.join("bin").join("ffmpeg.exe")).find(|candidate| candidate.is_file())
 }
 
 /// The renderer's reply to `trim:download-ffmpeg`: `{ "ok": true, "path":
 /// "<string>", "version": "<string or null>", "source": "<url>" }`,
 /// `{ "ok": false, "canceled": true }` or `{ "ok": false, "error": "<message>"
 /// }`.
-pub fn download_reply(_outcome: &DownloadOutcome) -> serde_json::Value {
-    todo!("shape the download reply")
+pub fn download_reply(outcome: &DownloadOutcome) -> serde_json::Value {
+    match outcome {
+        DownloadOutcome::Done { path, version, source } => {
+            json!({ "ok": true, "path": path.to_string_lossy(), "version": version, "source": source })
+        }
+        DownloadOutcome::Canceled => json!({ "ok": false, "canceled": true }),
+        DownloadOutcome::Failed(error) => json!({ "ok": false, "error": error }),
+    }
 }
 
 /// The renderer's reply to `trim:capability` once the NAS has been probed:
 /// `{ ok: true, mode: "server", version }` when the NAS has ffmpeg, else
 /// `{ ok: true, mode: "local", source: "custom"|"downloaded"|"path" }` when
 /// this PC has one, else `{ ok: true, mode: "none" }`.
-pub fn capability_reply(_server: &FfmpegProbe, _local: Option<&LocalFfmpeg>) -> serde_json::Value {
-    todo!("shape the capability reply")
+pub fn capability_reply(server: &FfmpegProbe, local: Option<&LocalFfmpeg>) -> serde_json::Value {
+    if server.available {
+        return json!({ "ok": true, "mode": "server", "version": server.version });
+    }
+    match local {
+        Some(local) => json!({ "ok": true, "mode": "local", "source": local.source.as_str() }),
+        None => json!({ "ok": true, "mode": "none" }),
+    }
 }

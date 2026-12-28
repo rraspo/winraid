@@ -6,9 +6,15 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::remote::SessionError;
+use tokio::sync::Semaphore;
 
+use crate::remote::{SessionError, SessionErrorKind};
+
+use super::cors::{preflight_response, with_cors};
+use super::mime::mime_for_path;
+use super::range::{content_range, plan_body, BodyPlan};
 use super::response::MediaResponse;
+use super::thumbs::{full_cache_path, make_thumbnail, read_fresh, thumb_cache_path, write_stamped};
 
 /// How many thumbnails are generated at once. A cache miss downloads the
 /// whole image, so an unbounded burst (a big folder opening) would saturate
@@ -50,8 +56,68 @@ pub enum UrlError {
 /// over: `/<connectionId>/<remote/path>`. The first segment is the
 /// connection id, decoded; the rest, decoded as a whole, is the remote path.
 /// `query` is the part after `?` without it.
-pub fn parse_stream_url(_uri_path: &str, _query: Option<&str>) -> Result<StreamTarget, UrlError> {
-    todo!("parse the protocol URL")
+pub fn parse_stream_url(uri_path: &str, query: Option<&str>) -> Result<StreamTarget, UrlError> {
+    let rest = uri_path.strip_prefix('/').ok_or(UrlError::Invalid)?;
+    let (encoded_connection, encoded_path) = rest.split_once('/').ok_or(UrlError::Invalid)?;
+    if encoded_connection.is_empty() {
+        return Err(UrlError::Invalid);
+    }
+    let connection_id = percent_decode(encoded_connection).ok_or(UrlError::BadEncoding)?;
+    let remote_path = format!("/{}", percent_decode(encoded_path).ok_or(UrlError::BadEncoding)?);
+    if !is_safe_connection_id(&connection_id) || !crate::remote::is_valid_remote_path(&remote_path) {
+        return Err(UrlError::Invalid);
+    }
+    let pairs: Vec<(&str, &str)> = query
+        .unwrap_or_default()
+        .split('&')
+        .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+        .collect();
+    let first_value = |name: &str| pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| *value);
+    Ok(StreamTarget {
+        connection_id,
+        remote_path,
+        thumb: first_value("thumb") == Some("1"),
+        requested_modified: super::freshness::parse_requested_modified(query),
+        bust: first_value("bust").is_some(),
+    })
+}
+
+/// A connection id becomes a folder name in the cache, so anything that could
+/// step out of it is refused.
+fn is_safe_connection_id(connection_id: &str) -> bool {
+    !connection_id.is_empty()
+        && connection_id != "."
+        && connection_id != ".."
+        && connection_id.chars().all(|character| character.is_alphanumeric() || matches!(character, '-' | '_' | '.'))
+}
+
+/// Decodes `%XX` escapes as UTF-8. `None` for a cut-short or non-hex escape
+/// and for bytes that are not UTF-8.
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = hex_value(*bytes.get(index + 1)?)?;
+            let low = hex_value(*bytes.get(index + 2)?)?;
+            decoded.push(high * 16 + low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn hex_value(digit: u8) -> Option<u8> {
+    match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        b'A'..=b'F' => Some(digit - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Facts about a remote file the protocol needs.
@@ -104,15 +170,15 @@ pub struct MediaRequest {
 
 /// Serves protocol requests from a connection's source and the on-disk
 /// thumbnail cache under `thumbs_dir` (`<userData>/thumbs`).
-#[allow(dead_code)]
 pub struct MediaService<P: MediaSessionProvider> {
     provider: Arc<P>,
     thumbs_dir: PathBuf,
+    thumbnail_slots: Semaphore,
 }
 
 impl<P: MediaSessionProvider> MediaService<P> {
     pub fn new(provider: Arc<P>, thumbs_dir: PathBuf) -> MediaService<P> {
-        MediaService { provider, thumbs_dir }
+        MediaService { provider, thumbs_dir, thumbnail_slots: Semaphore::new(THUMBNAIL_CONCURRENCY) }
     }
 
     /// Answers one request. Every reply, of every status, carries the CORS
@@ -167,7 +233,166 @@ impl<P: MediaSessionProvider> MediaService<P> {
     /// 9. A `NoSuchFile` while reading is 404 `File not found`; any other
     ///    failure (a dropped connection included) is 500 `Internal Server
     ///    Error`. Neither writes a cache file.
-    pub async fn handle(&self, _request: MediaRequest) -> MediaResponse {
-        todo!("serve a protocol request")
+    pub async fn handle(&self, request: MediaRequest) -> MediaResponse {
+        with_cors(self.respond(request).await)
+    }
+
+    async fn respond(&self, request: MediaRequest) -> MediaResponse {
+        let method = request.method.to_ascii_uppercase();
+        match method.as_str() {
+            "OPTIONS" => return preflight_response(),
+            "GET" | "HEAD" => {}
+            _ => return text_response(405, "Method Not Allowed").with_header("Allow", "GET, HEAD, OPTIONS"),
+        }
+        let mut response = self.serve(&request, method == "HEAD").await;
+        if method == "HEAD" {
+            response.body.clear();
+        }
+        response
+    }
+
+    /// Steps 2 to 9. `head` skips the reads whose bytes would be thrown away.
+    async fn serve(&self, request: &MediaRequest, head: bool) -> MediaResponse {
+        let Ok(target) = parse_stream_url(&request.uri_path, request.query.as_deref()) else {
+            return text_response(400, "Bad Request");
+        };
+        let range = request.range.as_deref().map(str::trim).filter(|header| !header.is_empty());
+        let content_type = mime_for_path(&target.remote_path);
+        let wants_thumb = target.thumb && content_type.starts_with("image/");
+        let paths = CachePaths {
+            thumb: thumb_cache_path(&self.thumbs_dir, &target.connection_id, &target.remote_path),
+            full: full_cache_path(&self.thumbs_dir, &target.connection_id, &target.remote_path),
+        };
+        let modified = target.requested_modified;
+
+        if target.bust {
+            let doomed = paths.clone();
+            blocking(move || {
+                let _ = std::fs::remove_file(doomed.full);
+                let _ = std::fs::remove_file(doomed.thumb);
+            })
+            .await;
+        }
+        if range.is_none() {
+            let cached_path = if wants_thumb { paths.thumb.clone() } else { paths.full.clone() };
+            if let Some(Some(bytes)) = blocking(move || read_fresh(&cached_path, modified)).await {
+                return if wants_thumb { thumbnail_response(bytes) } else { file_response(200, content_type, bytes.len() as u64, bytes) };
+            }
+        }
+
+        let Some(source) = self.provider.source(&target.connection_id).await else {
+            return text_response(404, "Connection not found or unavailable");
+        };
+        self.provider.touch(&target.connection_id);
+        let remote = target.remote_path.as_str();
+        let Ok(stat) = source.stat(remote).await else { return text_response(404, "File not found") };
+
+        match plan_body(range, stat.size) {
+            BodyPlan::Unsatisfiable { size } => {
+                let plan = BodyPlan::Unsatisfiable { size };
+                MediaResponse::new(416).with_header("Content-Range", content_range(&plan).unwrap_or_default())
+            }
+            BodyPlan::Partial { start, end, size } => {
+                let planned = end - start + 1;
+                let body = if head {
+                    Vec::new()
+                } else {
+                    match source.read_range(remote, start, planned).await {
+                        Ok(bytes) if bytes.is_empty() => return text_response(500, "Internal Server Error"),
+                        Ok(bytes) => bytes,
+                        Err(error) => return read_failure(&error),
+                    }
+                };
+                let served = if head { planned } else { body.len() as u64 };
+                let served_plan = BodyPlan::Partial { start, end: start + served - 1, size };
+                file_response(206, content_type, served, body)
+                    .with_header("Content-Range", content_range(&served_plan).unwrap_or_default())
+            }
+            BodyPlan::Full { size } => {
+                if head && !wants_thumb {
+                    return file_response(200, content_type, size, Vec::new());
+                }
+                let permit = if wants_thumb { self.thumbnail_slots.acquire().await.ok() } else { None };
+                let downloaded = if size == 0 { Ok(Vec::new()) } else { source.read_range(remote, 0, size).await };
+                drop(permit);
+                let bytes = match downloaded {
+                    Ok(bytes) if bytes.is_empty() && size > 0 => return text_response(500, "Internal Server Error"),
+                    Ok(bytes) => bytes,
+                    Err(error) => return read_failure(&error),
+                };
+                // A file that shrank, or one answered to an unreadable Range,
+                // is served but never cached.
+                let cacheable = range.is_none() && bytes.len() as u64 == size;
+                let is_image = content_type.starts_with("image/");
+                let (bytes, thumbnail) = blocking(move || store_and_thumbnail(bytes, is_image, wants_thumb, cacheable, modified, paths))
+                    .await
+                    .unwrap_or_default();
+                match thumbnail.filter(|_| wants_thumb) {
+                    Some(thumbnail) => thumbnail_response(thumbnail),
+                    None => file_response(200, content_type, bytes.len() as u64, bytes),
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachePaths {
+    thumb: PathBuf,
+    full: PathBuf,
+}
+
+/// Runs disk work off the async threads. `None` only if the task died.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    tokio::task::spawn_blocking(work).await.ok()
+}
+
+/// Writes the full-size copy and, for an image whose thumbnail is missing or
+/// wanted, makes and writes the thumbnail. A failed cache write is dropped:
+/// the reply never depends on it.
+fn store_and_thumbnail(
+    bytes: Vec<u8>,
+    is_image: bool,
+    thumbnail_wanted: bool,
+    cacheable: bool,
+    modified: Option<f64>,
+    paths: CachePaths,
+) -> (Vec<u8>, Option<Vec<u8>>) {
+    if cacheable {
+        let _ = write_stamped(&paths.full, &bytes, modified);
+    }
+    let thumbnail_missing = cacheable && read_fresh(&paths.thumb, modified).is_none();
+    let thumbnail = if is_image && (thumbnail_wanted || thumbnail_missing) { make_thumbnail(&bytes) } else { None };
+    if let (true, Some(thumbnail)) = (cacheable, &thumbnail) {
+        let _ = write_stamped(&paths.thumb, thumbnail, modified);
+    }
+    (bytes, thumbnail)
+}
+
+fn text_response(status: u16, text: &str) -> MediaResponse {
+    MediaResponse::new(status).with_header("Content-Type", "text/plain; charset=utf-8").with_body(text.as_bytes().to_vec())
+}
+
+fn file_response(status: u16, content_type: &str, length: u64, body: Vec<u8>) -> MediaResponse {
+    MediaResponse::new(status)
+        .with_header("Content-Type", content_type)
+        .with_header("Content-Length", length.to_string())
+        .with_header("Accept-Ranges", "bytes")
+        .with_header("Cache-Control", CACHE_CONTROL)
+        .with_body(body)
+}
+
+fn thumbnail_response(jpeg: Vec<u8>) -> MediaResponse {
+    MediaResponse::new(200)
+        .with_header("Content-Type", "image/jpeg")
+        .with_header("Content-Length", jpeg.len().to_string())
+        .with_header("Cache-Control", CACHE_CONTROL)
+        .with_body(jpeg)
+}
+
+fn read_failure(error: &SessionError) -> MediaResponse {
+    match error.kind {
+        SessionErrorKind::NoSuchFile => text_response(404, "File not found"),
+        _ => text_response(500, "Internal Server Error"),
     }
 }
