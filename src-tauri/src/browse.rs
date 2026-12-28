@@ -39,6 +39,31 @@ pub struct AppConnector {
     app: AppHandle,
 }
 
+/// The host-key policy every SSH connection of the app follows: a pinned key
+/// must match, a new host is pinned on first use.
+pub fn host_key_check(app: &AppHandle) -> HostKeyCheck {
+    let app = app.clone();
+    Arc::new(move |host, port, raw_key| {
+        let verdict = app
+            .state::<ConfigStore>()
+            .with(|config| {
+                config.verify_host_key(host, Some(port), raw_key, true).map_err(|error| CommandError {
+                    code: "CONFIG_WRITE_FAILED",
+                    message: error.to_string(),
+                })
+            })
+            .map_err(|error| error.message)?;
+        match verdict {
+            HostKeyVerdict::Changed { pinned, presented } => Err(host_key_changed_message(host, &pinned, &presented)),
+            HostKeyVerdict::PinnedOnFirstUse { fingerprint } => {
+                eprintln!("[ssh] pinned the host key of {host}:{port} on first use: {fingerprint}");
+                Ok(())
+            }
+            HostKeyVerdict::Trusted | HostKeyVerdict::TrustedUnpinned { .. } => Ok(()),
+        }
+    })
+}
+
 impl Connector for AppConnector {
     type Session = SshSession;
 
@@ -48,26 +73,7 @@ impl Connector for AppConnector {
             .as_ref()
             .and_then(SshTarget::from_connection)
             .ok_or_else(|| "not an SFTP connection".to_string())?;
-        let app = self.app.clone();
-        let check: HostKeyCheck = Arc::new(move |host, port, raw_key| {
-            let verdict = app
-                .state::<ConfigStore>()
-                .with(|config| {
-                    config.verify_host_key(host, Some(port), raw_key, true).map_err(|error| CommandError {
-                        code: "CONFIG_WRITE_FAILED",
-                        message: error.to_string(),
-                    })
-                })
-                .map_err(|error| error.message)?;
-            match verdict {
-                HostKeyVerdict::Changed { pinned, presented } => Err(host_key_changed_message(host, &pinned, &presented)),
-                HostKeyVerdict::PinnedOnFirstUse { fingerprint } => {
-                    eprintln!("[ssh] pinned the host key of {host}:{port} on first use: {fingerprint}");
-                    Ok(())
-                }
-                HostKeyVerdict::Trusted | HostKeyVerdict::TrustedUnpinned { .. } => Ok(()),
-            }
-        });
+        let check = host_key_check(&self.app);
         let session = SshSession::connect(&target, check).await.map_err(|error| {
             eprintln!("[pool] connecting {connection_id} failed: {error}");
             error
@@ -89,6 +95,12 @@ pub type Pool = BrowsePool<AppConnector>;
 /// Downloads take their sessions from the browse pool, as `getSftp: _poolGet`.
 pub struct PoolProvider {
     pool: Arc<Pool>,
+}
+
+impl PoolProvider {
+    pub fn new(pool: Arc<Pool>) -> PoolProvider {
+        PoolProvider { pool }
+    }
 }
 
 impl SessionProvider for PoolProvider {
@@ -118,7 +130,7 @@ impl BrowseState {
         let emitter = app.clone();
         let names = app.clone();
         let downloads = DownloadManager::new(
-            Arc::new(PoolProvider { pool: pool.clone() }),
+            Arc::new(PoolProvider::new(pool.clone())),
             Arc::new(move |snapshot| {
                 let _ = emitter.emit("downloads:update", snapshot);
             }),

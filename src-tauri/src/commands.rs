@@ -95,6 +95,13 @@ pub const PORTED: &[&str] = &[
     "trim_download_ffmpeg",
     "trim_cancel_ffmpeg_download",
     "trim_locate_ffmpeg",
+    "remote_size_scan",
+    "remote_size_cancel",
+    "remote_size_scan_subtree",
+    "size_load_cache",
+    "size_save_cache",
+    "backup_run",
+    "backup_cancel",
 ];
 
 #[derive(Debug, Serialize)]

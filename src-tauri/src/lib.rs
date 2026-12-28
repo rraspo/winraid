@@ -149,9 +149,12 @@ pub fn run() {
             let browse_handle = app.handle().clone();
             let browse = tauri::async_runtime::block_on(async move { browse::BrowseState::new(&browse_handle) });
             let media_pool = browse.pool.clone();
+            let size_pool = browse.pool.clone();
             app.manage(browse);
             let media_data = user_data.clone().unwrap_or_else(|_| std::env::temp_dir().join("WinRaid"));
             app.manage(media_runtime::MediaState::new(media_pool, media_data));
+            app.manage(size::commands::SizeState::new(&handle, user_data.as_deref().ok(), size_pool));
+            app.manage(backup::commands::BackupState::new(&handle));
 
             let args: Vec<String> = std::env::args().skip(1).collect();
             let start_hidden = starts_hidden(&args);
