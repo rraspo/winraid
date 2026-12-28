@@ -7,11 +7,15 @@
 //! watcher itself behind injected time, file sizes, directory listings and
 //! event sources, so every behaviour is testable without a real filesystem;
 //! their module docs list the few places where the port deliberately fixes
-//! the Electron build's behaviour instead of copying it.
+//! the Electron build's behaviour instead of copying it. [`live`] puts the
+//! real filesystem behind those injected traits and [`service`] runs the hub
+//! on a background thread in the app.
 
 pub mod folder_mode;
 pub mod hub;
+pub mod live;
 pub mod rules;
+pub mod service;
 pub mod stability;
 pub mod startup;
 
