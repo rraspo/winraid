@@ -69,6 +69,7 @@ import { createAppTransferEngine } from './transfer/app-engine.js'
 import { deletesLocalAfterUpload } from './folder-mode.js'
 import { isExtensionBlocked } from './watch-rules.js'
 import { wireTrayEvents } from './tray-events.js'
+import { startsHidden, getAutostart, setAutostart } from './autostart.js'
 import { watchableConnections } from './watchable.js'
 import { planLaunchWatchers, withWatchIntent, describeBlockedWatcher } from './watcher-startup.js'
 import { CONFIG_SET_ALLOWLIST } from './config-allowlist.js'
@@ -331,9 +332,10 @@ function createWindow() {
     minHeight: 520,
     backgroundColor: '#0F1419',
     icon: join(__dirname, '../../assets/winraid_icon.ico'),
-    // show: true so the window appears immediately — no dependency on
-    // ready-to-show which can deadlock if the renderer errors before paint.
-    show: true,
+    // Shown immediately — no dependency on ready-to-show, which can deadlock
+    // if the renderer errors before paint. A login-item launch starts hidden
+    // in the tray instead.
+    show: !startsHidden(process.argv),
     // The renderer draws its own title bar (src/components/shell/TitleBar);
     // this hides the OS one while keeping native snap/resize behavior.
     titleBarStyle: 'hidden',
@@ -689,6 +691,8 @@ async function backupDownloadFile(sftp, remotePath, localPath) {
 // ---------------------------------------------------------------------------
 function registerIPC() {
   ipcMain.handle('app:version', () => app.getVersion())
+  ipcMain.handle('app:getAutostart', () => getAutostart(app))
+  ipcMain.handle('app:setAutostart', (_event, enabled) => setAutostart(app, enabled))
 
   // -- Window controls (custom frameless title bar) --------------------------
   ipcMain.handle('window:minimize', () => {

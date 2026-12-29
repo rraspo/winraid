@@ -12,6 +12,8 @@ import { vi } from 'vitest'
 export function createWinraidMock(overrides = {}) {
   return {
     getVersion: vi.fn().mockResolvedValue('1.1.0'),
+    getAutostart: vi.fn().mockResolvedValue(false),
+    setAutostart: vi.fn().mockImplementation((enabled) => Promise.resolve(Boolean(enabled))),
     getPathForFile: vi.fn((f) => f?.path ?? ''),
     selectFolder: vi.fn().mockResolvedValue(null),
     showImageContextMenu: vi.fn().mockResolvedValue({ ok: true }),
@@ -198,5 +200,8 @@ export function createWinraidMock(overrides = {}) {
       locateFfmpeg: vi.fn().mockResolvedValue({ ok: true, path: 'C:/tools/ffmpeg.exe' }),
       ...overrides.remote,
     },
+
+    ...(overrides.getAutostart && { getAutostart: overrides.getAutostart }),
+    ...(overrides.setAutostart && { setAutostart: overrides.setAutostart }),
   }
 }

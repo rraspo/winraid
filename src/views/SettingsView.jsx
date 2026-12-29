@@ -4,6 +4,7 @@ import { RefreshCw, Download, Check } from 'lucide-react'
 import Tooltip from '../components/ui/Tooltip'
 import Button from '../components/ui/Button'
 import SegmentedControl from '../components/ui/SegmentedControl'
+import * as toast from '../services/toast'
 import { formatSize } from '../utils/format'
 import { SNAPSHOT_FORMATS } from '../utils/snapshotFormats'
 import { ACCENT_PALETTE, normalizeAppearance, resolveAccentHex } from '../utils/accent'
@@ -23,6 +24,8 @@ const DIRECTORY_CACHE_OPTIONS = [
 export default function SettingsView({ onTrashByConnectionChanged, defaultConnectionId = null, onSetDefault } = {}) {
   const [watching, setWatching] = useState(false)
   const [watcherError, setWatcherError] = useState(null)
+  const [autostart, setAutostart] = useState(false)
+  const [autostartBusy, setAutostartBusy] = useState(false)
   const [version, setVersion] = useState('')
   const [updateStatus, setUpdateStatus] = useState(null) // { status, version?, percent?, error? }
   const [cacheBytes, setCacheBytes] = useState(0)
@@ -51,6 +54,10 @@ export default function SettingsView({ onTrashByConnectionChanged, defaultConnec
 
   useEffect(() => {
     window.winraid?.getVersion().then(setVersion).catch(() => {})
+  }, [])
+
+  useEffect(() => {
+    window.winraid?.getAutostart?.().then((enabled) => setAutostart(enabled === true)).catch(() => {})
   }, [])
 
   useEffect(() => {
@@ -134,6 +141,20 @@ export default function SettingsView({ onTrashByConnectionChanged, defaultConnec
     const res = await window.winraid?.cache.thumbSize().catch(() => ({ bytes: 0 }))
     setCacheBytes(res?.bytes ?? 0)
     setClearing(false)
+  }
+
+  async function handleAutostartToggle() {
+    setAutostartBusy(true)
+    try {
+      setAutostart((await window.winraid.setAutostart(!autostart)) === true)
+    } catch {
+      toast.show({ type: 'error', msg: 'Could not change Start with Windows.' })
+      try {
+        setAutostart((await window.winraid.getAutostart()) === true)
+      } catch { /* keep the last known state */ }
+    } finally {
+      setAutostartBusy(false)
+    }
   }
 
   async function handleWatcherToggle() {
@@ -345,6 +366,23 @@ export default function SettingsView({ onTrashByConnectionChanged, defaultConnec
                 </Button>
               </Tooltip>
               {watcherError && <p role="alert" className={`${styles.hint} ${styles.watcherError}`}>{watcherError}</p>}
+              <div className={styles.switchRow}>
+                <span className={styles.switchText}>
+                  <span className={styles.fieldLabel}>Start with Windows</span>
+                  <span className={styles.hint}>Open WinRaid in the tray when you sign in.</span>
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={autostart}
+                  aria-label="Start with Windows"
+                  disabled={autostartBusy}
+                  className={`${styles.switchTrack} ${autostart ? styles.switchOn : ''}`}
+                  onClick={handleAutostartToggle}
+                >
+                  <span className={styles.switchThumb} aria-hidden="true" />
+                </button>
+              </div>
               <p className={styles.hint}>Closing the window keeps WinRaid running in the tray — watchers stay armed.</p>
             </div>
           </section>

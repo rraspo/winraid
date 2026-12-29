@@ -19,6 +19,10 @@ contextBridge.exposeInMainWorld('winraid', {
 
   // -- App -----------------------------------------------------------------
   getVersion: () => ipcRenderer.invoke('app:version'),
+  /** Whether WinRaid starts with Windows (boolean). */
+  getAutostart: () => ipcRenderer.invoke('app:getAutostart'),
+  /** Turn start-with-Windows on or off; resolves to the state actually in effect. */
+  setAutostart: (enabled) => ipcRenderer.invoke('app:setAutostart', enabled),
 
   // -- Window controls (custom frameless title bar) -------------------------
   window: {
