@@ -1,5 +1,6 @@
 // Top-level config keys the renderer is allowed to write. A write to
-// anything else is refused in main.
+// anything else is refused by the backend. src-tauri/src/config/mod.rs keeps
+// the same list and a Rust test holds the two equal.
 //
 // This is a security boundary, so it stays a list rather than a pattern. It
 // lives in its own module so a test can hold it against what the renderer

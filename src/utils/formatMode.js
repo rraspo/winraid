@@ -1,7 +1,7 @@
 // Converts a stat "%a"-style octal mode ("755") into an rwx triplet
 // ("rwxr-xr-x") for the Properties dialog's Remote attributes section.
 // Returns null for anything that isn't a 3-4 digit octal mode rather than
-// throwing on unexpected server output. Mirrors electron/remote-entry-info.js's
+// throwing on unexpected server output. Mirrors the Rust entry-info formatter's
 // formatMode — duplicated rather than imported so the renderer never reaches
 // across the main-process boundary for a ten-line pure function.
 export function formatMode(octalStr) {

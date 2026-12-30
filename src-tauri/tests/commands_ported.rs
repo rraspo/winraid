@@ -1,5 +1,5 @@
-//! Every command the renderer can invoke is ported. The list of channels is `src/platform/preloadManifest.json`,
-//! generated from `electron/preload.js`; `commands::PORTED` is what the
+//! Every command the renderer can invoke is ported. The list of channels is `src/platform/preloadManifest.json`;
+//! `commands::PORTED` is what the
 //! Tauri build answers instead of `NOT_PORTED`, and the handler list in
 //! `src/lib.rs` is what actually answers.
 

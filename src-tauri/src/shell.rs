@@ -22,6 +22,7 @@ use crate::commands::ConfigStore;
 use crate::desktop::activity::{activity_file, ActivityStore};
 use crate::desktop::autostart::{carry_over_autostart, AutostartCall, ElectronLoginItem, AUTOSTART_CARRIED_KEY};
 use crate::desktop::clock::SystemClock;
+use crate::desktop::file_drop::{parse_request, reply, FILE_PATHS_EVENT};
 use crate::desktop::logger::{LogError, LogLevel, Logger};
 use crate::desktop::memory::{memory_target, MemoryTarget};
 use crate::desktop::notifications::{notification_for, notify, DesktopNotification, Notifier, NotifyEvent};
@@ -247,6 +248,64 @@ fn set_memory_target<R: Runtime>(window: &WebviewWindow<R>, visible: bool) {
     let _ = (window, visible);
 }
 
+/// Answers the renderer's `winraid-file-paths` web messages: the page posts
+/// its dropped `File` objects with the request, WebView2 passes them to the
+/// host as `ICoreWebView2File`s, and their paths go back as a `file-paths`
+/// event. Any other web message (Tauri's own IPC) is left untouched.
+fn register_file_path_replies<R: Runtime>(window: &WebviewWindow<R>) {
+    #[cfg(windows)]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2File, ICoreWebView2WebMessageReceivedEventArgs2,
+        };
+        use webview2_com::{take_pwstr, WebMessageReceivedEventHandler};
+        use windows::core::Interface;
+
+        let target = window.clone();
+        let _ = window.with_webview(move |webview| {
+            // SAFETY: the controller is a live COM object owned by the window,
+            // this closure runs on the thread that created it, and the handler
+            // runs on that same thread.
+            unsafe {
+                let Ok(core) = webview.controller().CoreWebView2() else { return };
+                let handler = WebMessageReceivedEventHandler::create(Box::new(move |_sender, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    let mut message = windows::core::PWSTR::null();
+                    if args.TryGetWebMessageAsString(&mut message).is_err() {
+                        return Ok(());
+                    }
+                    let Some(id) = parse_request(&take_pwstr(message)) else { return Ok(()) };
+
+                    let mut paths = Vec::new();
+                    if let Ok(args) = args.cast::<ICoreWebView2WebMessageReceivedEventArgs2>() {
+                        if let Ok(objects) = args.AdditionalObjects() {
+                            let mut count = 0u32;
+                            let _ = objects.Count(&mut count);
+                            for index in 0..count {
+                                let Ok(object) = objects.GetValueAtIndex(index) else { continue };
+                                let Ok(file) = object.cast::<ICoreWebView2File>() else { continue };
+                                let mut path = windows::core::PWSTR::null();
+                                if file.Path(&mut path).is_ok() {
+                                    paths.push(take_pwstr(path));
+                                }
+                            }
+                        }
+                    }
+                    let _ = target.emit(FILE_PATHS_EVENT, reply(id, paths));
+                    Ok(())
+                }));
+                let mut token = Default::default();
+                let _ = core.add_WebMessageReceived(&handler, &mut token);
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        let _ = (parse_request, reply, FILE_PATHS_EVENT);
+    }
+}
+
 /// Creates the main window from its `tauri.conf.json` entry, hidden when the
 /// launch starts in the tray, with close-to-tray and the maximize event.
 pub fn create_main_window<R: Runtime>(app: &AppHandle<R>, start_hidden: bool) -> tauri::Result<WebviewWindow<R>> {
@@ -260,6 +319,7 @@ pub fn create_main_window<R: Runtime>(app: &AppHandle<R>, start_hidden: bool) ->
         .unwrap_or_default();
     let window = guarded(WebviewWindowBuilder::from_config(app, &config)?, app).visible(!start_hidden).build()?;
     set_memory_target(&window, !start_hidden);
+    register_file_path_replies(&window);
 
     let maximized = Arc::new(AtomicBool::new(window.is_maximized().unwrap_or(false)));
     let watched = window.clone();

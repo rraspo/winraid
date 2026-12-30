@@ -133,7 +133,7 @@ describe('PlayOverlay wall autoplay', () => {
     act(() => setInView(tile('clip.mp4'), true))
     const player = tile('clip.mp4').querySelector('video')
     expect(player).toBeTruthy()
-    expect(player.getAttribute('src')).toBe('nas-stream://c1/photos/clip.mp4')
+    expect(player.getAttribute('src')).toBe('http://nas-stream.localhost/c1/photos/clip.mp4')
     expect(player.muted).toBe(true)
     expect(player.hasAttribute('loop')).toBe(true)
     expect(player.hasAttribute('autoplay')).toBe(true)
@@ -204,7 +204,7 @@ describe('PlayOverlay wall autoplay', () => {
     await mount()
     emit([image('/photos/anim.gif'), image('/photos/still.jpg')])
     expect(tile('anim.gif').getAttribute('data-type')).toBe('image')
-    expect(tile('anim.gif').querySelector('img').getAttribute('src')).toBe('nas-stream://c1/photos/anim.gif')
+    expect(tile('anim.gif').querySelector('img').getAttribute('src')).toBe('http://nas-stream.localhost/c1/photos/anim.gif')
     expect(tile('still.jpg').querySelector('img').getAttribute('src')).toMatch(/\?thumb=1/)
   })
 
@@ -215,7 +215,7 @@ describe('PlayOverlay wall autoplay', () => {
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 200)) })
     const stillTile = tile('still.jpg')
     const full = stillTile.querySelector('img[data-full]')
-    expect(full.getAttribute('src')).toBe('nas-stream://c1/photos/still.jpg')
+    expect(full.getAttribute('src')).toBe('http://nas-stream.localhost/c1/photos/still.jpg')
     fireEvent.click(stillTile)
     expect(stillTile.querySelector('img[data-full]')).toBeNull()
   })
@@ -223,7 +223,7 @@ describe('PlayOverlay wall autoplay', () => {
   it('an upper-case .GIF is treated the same way', async () => {
     await mount()
     emit([image('/photos/LOOP.GIF')])
-    expect(tile('LOOP.GIF').querySelector('img').getAttribute('src')).toBe('nas-stream://c1/photos/LOOP.GIF')
+    expect(tile('LOOP.GIF').querySelector('img').getAttribute('src')).toBe('http://nas-stream.localhost/c1/photos/LOOP.GIF')
   })
 
   it('opening the viewer drops every wall player and leaves the viewer its own', async () => {

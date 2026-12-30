@@ -1,12 +1,14 @@
-import { describe, it, expect, vi } from 'vitest'
-import { readFileSync } from 'fs'
-import { resolve } from 'path'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { buildTauriApi, NOT_PORTED } from './tauriApi'
 import manifest from './preloadManifest.json'
-import { parsePreload, commandName } from '../../scripts/tauri-api-manifest.js'
 
-const preloadSource = readFileSync(resolve(import.meta.dirname, '../../electron/preload.js'), 'utf8')
-const expected = parsePreload(preloadSource)
+/** 'remote:trashCheck' -> 'remote_trash_check', 'size:load-cache' -> 'size_load_cache'. */
+function commandName(channel) {
+  return channel
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/[:\-]/g, '_')
+    .toLowerCase()
+}
 
 function lookup(api, path) {
   return path.split('.').reduce((node, part) => node?.[part], api)
@@ -20,24 +22,16 @@ function makeApi(overrides = {}) {
   return { api, invoke, listen, onNotPorted }
 }
 
-describe('preload coverage', () => {
-  it('keeps the generated manifest in step with electron/preload.js', () => {
-    expect(manifest, 'run: npm run tauri:manifest').toEqual(expected)
-  })
-
-  it('parses a Windows checkout of preload.js (CRLF line endings) the same way', () => {
-    expect(parsePreload(preloadSource.replace(/\r?\n/g, '\r\n'))).toEqual(expected)
-  })
-
-  it('exposes every preload method as a function on the shim', () => {
+describe('manifest coverage', () => {
+  it('exposes every manifest entry as a function on the shim', () => {
     const { api } = makeApi()
-    const missing = expected.map((entry) => entry.path).filter((path) => typeof lookup(api, path) !== 'function')
+    const missing = manifest.map((entry) => entry.path).filter((path) => typeof lookup(api, path) !== 'function')
     expect(missing).toEqual([])
   })
 
-  it('exposes nothing the preload does not', () => {
+  it('exposes nothing the manifest does not list', () => {
     const { api } = makeApi()
-    const paths = new Set(expected.map((entry) => entry.path))
+    const paths = new Set(manifest.map((entry) => entry.path))
     const extra = []
     for (const [key, value] of Object.entries(api)) {
       if (typeof value === 'function') {
@@ -49,8 +43,15 @@ describe('preload coverage', () => {
     expect(extra).toEqual([])
   })
 
-  it('maps every invoke channel to a unique command name', () => {
-    const commands = expected.filter((entry) => entry.kind === 'invoke').map((entry) => entry.command)
+  it('lists every path once', () => {
+    const paths = manifest.map((entry) => entry.path)
+    expect(new Set(paths).size).toBe(paths.length)
+  })
+
+  it('names every invoke command after its channel, once each', () => {
+    const invokes = manifest.filter((entry) => entry.kind === 'invoke')
+    for (const entry of invokes) expect(entry.command, entry.channel).toBe(commandName(entry.channel))
+    const commands = invokes.map((entry) => entry.command)
     expect(commands).toHaveLength(106)
     expect(new Set(commands).size).toBe(commands.length)
   })
@@ -87,11 +88,64 @@ describe('invoke mapping', () => {
     const { api } = makeApi()
     await expect(api.window.isMaximized()).resolves.toBe('ok')
   })
+})
 
-  it('getPathForFile is synchronous and does not call the backend', () => {
+describe('getPathsForFiles', () => {
+  const files = [{ name: 'a.txt' }]
+  let post
+
+  function replyFor(listen) {
+    return listen.mock.calls.find(([channel]) => channel === 'file-paths')[1]
+  }
+
+  beforeEach(() => {
+    post = vi.fn()
+    window.chrome = { webview: { postMessageWithAdditionalObjects: post } }
+  })
+  afterEach(() => {
+    delete window.chrome
+    vi.useRealTimers()
+  })
+
+  it('resolves [] without calling the backend when WebView2 cannot post objects', async () => {
+    delete window.chrome
     const { api, invoke } = makeApi()
-    expect(api.getPathForFile({ name: 'a.txt' })).toBe('')
+    await expect(api.getPathsForFiles(files)).resolves.toEqual([])
     expect(invoke).not.toHaveBeenCalled()
+  })
+
+  it('posts the files with a request id and resolves the paths from the matching reply', async () => {
+    const { api, listen } = makeApi()
+    const pending = api.getPathsForFiles(files)
+    await Promise.resolve()
+    const [message, sent] = post.mock.calls[0]
+    const { kind, id } = JSON.parse(message)
+    expect(kind).toBe('winraid-file-paths')
+    expect(sent).toBe(files)
+    const handler = replyFor(listen)
+    handler({ payload: { id: 'someone-else', paths: ['X:\\no'] } })
+    handler({ payload: { id, paths: ['C:\\drop\\a.txt'] } })
+    await expect(pending).resolves.toEqual(['C:\\drop\\a.txt'])
+  })
+
+  it('stops listening once answered', async () => {
+    const unlisten = vi.fn()
+    const listen = vi.fn().mockResolvedValue(unlisten)
+    const { api } = makeApi({ listen })
+    const pending = api.getPathsForFiles(files)
+    await Promise.resolve()
+    const { id } = JSON.parse(post.mock.calls[0][0])
+    replyFor(listen)({ payload: { id, paths: [] } })
+    await pending
+    expect(unlisten).toHaveBeenCalled()
+  })
+
+  it('resolves [] after the timeout when no reply arrives', async () => {
+    vi.useFakeTimers()
+    const { api } = makeApi()
+    const pending = api.getPathsForFiles(files)
+    await vi.advanceTimersByTimeAsync(5100)
+    await expect(pending).resolves.toEqual([])
   })
 })
 
@@ -124,7 +178,7 @@ describe('not-ported errors', () => {
 })
 
 describe('event subscriptions', () => {
-  it('listens on the preload channel and unwraps the payload', async () => {
+  it('listens on the manifest channel and unwraps the payload', async () => {
     const listen = vi.fn().mockResolvedValue(() => {})
     const { api } = makeApi({ listen })
     const callback = vi.fn()

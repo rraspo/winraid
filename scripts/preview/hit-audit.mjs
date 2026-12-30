@@ -198,7 +198,7 @@ async function auditScreen(browser, name, width) {
   const context = await browser.newContext({ viewport: { width, height: HEIGHT } })
   const page = await context.newPage()
   try {
-    await page.route('nas-stream://**', fulfillNasStream)
+    await page.route('http://nas-stream.localhost/**', fulfillNasStream)
     await page.goto(`${BASE_URL}/?screen=${encodeURIComponent(name)}`, { waitUntil: 'domcontentloaded' })
     await page.waitForSelector('html[data-preview-ready], html[data-preview-error]', { timeout: 10000 })
     const driveError = await page.getAttribute('html', 'data-preview-error')

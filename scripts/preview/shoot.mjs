@@ -1,7 +1,7 @@
 // Renders the React renderer in headless Chromium (via the standalone Vite
 // server + preview bridge — see vite.config.js and bridge.js) and captures
 // one screenshot per named screen from screens.js. Used to review upcoming
-// redesign work against a design prototype without running Electron.
+// redesign work against a design prototype without running the Tauri shell.
 //
 // Usage: node scripts/preview/shoot.mjs   (or: npm run preview:shoot)
 import { chromium } from 'playwright'
@@ -55,7 +55,7 @@ async function shootScreen(browser, name) {
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } })
   const page = await context.newPage()
   try {
-    await page.route('nas-stream://**', fulfillNasStream)
+    await page.route('http://nas-stream.localhost/**', fulfillNasStream)
     await page.goto(`${BASE_URL}/?screen=${encodeURIComponent(name)}`, { waitUntil: 'domcontentloaded' })
     // The bridge marks either ready or error; an error names the step that
     // could not find its target so the failure is diagnosable from the log.

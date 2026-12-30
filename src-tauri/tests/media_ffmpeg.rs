@@ -586,8 +586,11 @@ fn the_fallback_encoder_is_h264() {
 
 #[test]
 fn the_download_candidates_are_https_zips_from_fixed_releases() {
-    assert_eq!(FFMPEG_WIN64_CANDIDATES.len(), 3);
-    for url in FFMPEG_WIN64_CANDIDATES {
+    assert!(!FFMPEG_WIN64_CANDIDATES.is_empty());
+    for candidate in FFMPEG_WIN64_CANDIDATES {
+        let url = candidate.url;
+        assert_eq!(candidate.sha256.len(), 64, "{url} carries a SHA-256 pin");
+        assert!(candidate.sha256.chars().all(|character| character.is_ascii_hexdigit()), "{url}");
         assert!(url.starts_with("https://"), "{url}");
         assert!(url.ends_with(".zip"), "{url}");
         assert!(!url.contains("latest"), "{url}");
@@ -598,7 +601,7 @@ fn the_download_candidates_are_https_zips_from_fixed_releases() {
 
 #[test]
 fn the_project_mirror_is_tried_first() {
-    assert!(FFMPEG_WIN64_CANDIDATES[0].contains("github.com/rraspo/winraid-deps"));
+    assert!(FFMPEG_WIN64_CANDIDATES[0].url.contains("github.com/rraspo/winraid-deps"));
     assert_eq!(FFMPEG_PINNED_VERSION, "8.1.2");
 }
 

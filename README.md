@@ -13,7 +13,7 @@
 <p align="center">
   <a href="https://github.com/rraspo/winraid/releases/latest"><img src="https://img.shields.io/github/v/release/rraspo/winraid?style=flat-square&color=blue" alt="Latest release" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D4?style=flat-square&logo=windows11&logoColor=white" alt="Windows 10/11" />
-  <img src="https://img.shields.io/badge/electron-37-47848F?style=flat-square&logo=electron&logoColor=white" alt="Electron" />
+  <img src="https://img.shields.io/badge/tauri-2-24C8DB?style=flat-square&logo=tauri&logoColor=white" alt="Tauri" />
   <img src="https://img.shields.io/github/license/rraspo/winraid?style=flat-square" alt="GPL-3.0 License" />
 </p>
 
@@ -121,7 +121,7 @@ External users are welcome. Issues and pull requests get triaged, and releases s
 - **What's New** screen after an update
 - **Dark and light themes** with a choice of accent color
 - **Live logs** — dated log files with in-app tail, clear, and reveal in Explorer
-- **Encrypted credentials** — passwords encrypted on disk via Windows DPAPI (Electron safeStorage)
+- **Encrypted credentials** — passwords encrypted on disk via Windows DPAPI
 
 ## Install
 
@@ -160,24 +160,32 @@ App-wide (Settings view):
 
 ## Building from source
 
-Requires **Node.js 18+**.
+Requires **Node.js 22+**, the stable **Rust** toolchain, and on Windows the
+Visual Studio C++ build tools and the WebView2 runtime (already part of
+Windows 11).
 
 ```bash
 git clone https://github.com/rraspo/winraid.git
 cd winraid
 npm install
-npm run dev          # dev server with hot reload
-npm test             # vitest
+npm run dev          # tauri dev: the app with hot reload
+npm test             # vitest (renderer and scripts)
 npm run lint         # eslint
-npm run dist         # build installer → release/WinRaid-Setup.exe
+npm run build        # tauri build: installer under src-tauri/target/release/bundle/nsis
+(cd src-tauri && cargo test)   # Rust tests
 ```
+
+`src/platform/preloadManifest.json` lists every method the renderer calls on
+`window.winraid` and the Rust command that answers it. Adding a method means
+adding an entry there, a command in `src-tauri/`, and the command's name to
+`PORTED` in `src-tauri/src/commands.rs`; a Rust test fails until all three agree.
 
 ### Preview the renderer in a browser
 
-The renderer normally only runs inside Electron, since it expects the
-`window.winraid` preload bridge and the `nas-stream://` protocol. For visual
+The renderer normally only runs inside the Tauri window, since it expects the
+`window.winraid` bridge and the `nas-stream` protocol. For visual
 review — screenshotting screens against a design prototype, or checking a UI
-change on a machine that can't run Electron — `scripts/preview/` stands up
+change on a machine that can't build the Rust side — `scripts/preview/` stands up
 the same React app in a plain browser, backed by synthetic fixture data
 (fake connections, queue jobs, files, logs) instead of real IPC.
 
@@ -194,11 +202,11 @@ contents.
 
 | Layer | Tech |
 |---|---|
-| Desktop shell | Electron 37 |
+| Desktop shell | Tauri 2 (Rust) |
 | Renderer | React 18 + Vite |
 | Styles | CSS Modules + design tokens |
-| File watcher | chokidar |
-| SFTP | ssh2 |
+| File watcher | notify |
+| SFTP | russh |
 | Icons | lucide-react |
 | Tests | vitest |
 

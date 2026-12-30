@@ -1,10 +1,12 @@
-// window.winraid for the Tauri shell. Same method names and call shapes as
-// electron/preload.js, generated from it (see preloadManifest.json): every
-// invoke-style call becomes invoke('<domain>_<name>', { args: [...] }) and
-// every on* subscription becomes a Tauri listen() that hands back a
-// synchronous unsubscribe, exactly like the preload helper.
+// window.winraid for the Tauri shell. preloadManifest.json is the contract
+// between the renderer and the Rust commands: one entry per method, naming its
+// path on window.winraid, its kind and its channel. Adding a method means
+// adding an entry there, a Rust command of the same name, and the command to
+// PORTED in src-tauri/src/commands.rs. Every invoke-style call becomes
+// invoke('<domain>_<name>', { args: [...] }) and every on* subscription becomes
+// a Tauri listen() that hands back a synchronous unsubscribe.
 //
-// A command the Rust side has not ported yet rejects with
+// A command the Rust side does not answer rejects with
 // { code: 'NOT_PORTED', message }. The shim shows that message as a toast
 // (once per command per session) and still rejects, so callers keep their
 // own error handling.
@@ -21,6 +23,43 @@ function setPath(target, path, value) {
   let node = target
   for (const part of parts.slice(0, -1)) node = node[part] ??= {}
   node[parts.at(-1)] = value
+}
+
+const FILE_PATHS_TIMEOUT_MS = 5000
+
+/**
+ * Maps dropped DOM File objects to their local paths. WebView2 is the only
+ * route: the page posts the files to the host as additional objects, and the
+ * host answers with a 'file-paths' event carrying the same request id. Tauri's
+ * own drag-drop handler stays off because it breaks in-page drag and drop.
+ * Resolves [] when the bridge is missing or the host does not answer in time.
+ */
+function pathsForFiles(files, listen) {
+  const post = window.chrome?.webview?.postMessageWithAdditionalObjects
+  if (typeof post !== 'function') return Promise.resolve([])
+  return new Promise((resolve) => {
+    const id = crypto.randomUUID()
+    let unlisten = null
+    let done = false
+    const finish = (paths) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      if (unlisten) unlisten()
+      resolve(paths)
+    }
+    const timer = setTimeout(() => finish([]), FILE_PATHS_TIMEOUT_MS)
+    listen('file-paths', (event) => {
+      if (event.payload?.id === id) finish(Array.isArray(event.payload.paths) ? event.payload.paths : [])
+    }).then((stop) => {
+      if (done) stop()
+      else unlisten = stop
+    })
+    // Posted after subscribing so the reply cannot outrun the listener.
+    Promise.resolve().then(() => {
+      if (!done) post.call(window.chrome.webview, JSON.stringify({ kind: 'winraid-file-paths', id }), files)
+    })
+  })
 }
 
 /**
@@ -57,9 +96,7 @@ export function buildTauriApi({ invoke, listen, onNotPorted = () => {} }) {
         }
       })
     } else {
-      // getPathForFile is synchronous and Tauri hands drop paths to the webview
-      // through its own drag-drop event, not through File objects.
-      setPath(api, entry.path, () => '')
+      setPath(api, entry.path, (files) => pathsForFiles(files, listen))
     }
   }
   return api

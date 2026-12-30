@@ -241,11 +241,11 @@ fn get_all_returns_the_whole_view() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn the_allowlist_matches_the_electron_build_entry_for_entry() {
+fn the_allowlist_matches_the_renderer_list_entry_for_entry() {
     let source = fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("electron").join("config-allowlist.js"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("src").join("platform").join("configAllowlist.js"),
     )
-    .expect("electron/config-allowlist.js readable");
+    .expect("src/platform/configAllowlist.js readable");
     let body = source.split('[').nth(1).and_then(|rest| rest.split(']').next()).expect("array literal");
     let electron: Vec<String> = body
         .split(',')

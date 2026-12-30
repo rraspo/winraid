@@ -2,7 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest'
 import { render, screen, fireEvent, act, within } from '@testing-library/react'
 import SettingsView from './SettingsView'
 import { createWinraidMock } from '../__mocks__/winraid'
-import { CONFIG_SET_ALLOWLIST } from '../../electron/config-allowlist.js'
+import { CONFIG_SET_ALLOWLIST } from '../platform/configAllowlist.js'
 
 // Contract under test — each SFTP connection chooses whether it has a trash,
 // and where.

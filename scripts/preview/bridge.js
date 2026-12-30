@@ -1,5 +1,5 @@
-// Installs a browser-only stand-in for window.winraid (the Electron preload
-// bridge, see electron/preload.js) plus the screen-driving logic that puts
+// Installs a browser-only stand-in for window.winraid (the Tauri bridge,
+// see src/platform/tauriApi.js) plus the screen-driving logic that puts
 // the app on the screen named by the ?screen= query param. Loaded via a
 // <script type="module"> injected before /src/main.jsx (see vite.config.js)
 // so the bridge exists before React mounts.
@@ -21,7 +21,7 @@ import {
   SIZE_TREES, SIZE_META, MEDIA_FILES, SYSTEM_ACCENT_COLOR, DOWNLOAD_JOBS,
 } from './fixtures.js'
 import { SCREEN_NAMES } from './screens.js'
-import { CONFIG_SET_ALLOWLIST } from '../../electron/config-allowlist.js'
+import { CONFIG_SET_ALLOWLIST } from '../../src/platform/configAllowlist.js'
 
 function clone(value) {
   return value === undefined ? value : JSON.parse(JSON.stringify(value))
@@ -62,7 +62,7 @@ const requestedTheme = new URLSearchParams(location.search).get('theme')
 if (requestedTheme === 'light' || requestedTheme === 'dark') configStore.appearance.theme = requestedTheme
 const queueJobs = clone(QUEUE_JOBS)
 // { mode, connectionId, paths } | null — the harness's stand-in for the main
-// process's single clipboard buffer (electron/clipboard.js).
+// process's single clipboard buffer (src-tauri/src/remote/clipboard.rs).
 let clipboardState = null
 
 const channels = {
@@ -86,7 +86,7 @@ const channels = {
 
 window.winraid = {
   getVersion: () => Promise.resolve('0.0.0-preview'),
-  getPathForFile: (file) => (file?.name ?? ''),
+  getPathsForFiles: (files) => Promise.resolve(Array.from(files ?? []).map((file) => file?.name ?? '').filter(Boolean)),
   selectFolder: () => Promise.resolve(null),
   selectDownloadPath: () => Promise.resolve(null),
   showImageContextMenu: () => Promise.resolve({ ok: true }),
@@ -112,7 +112,7 @@ window.winraid = {
     set: (key, value) => {
       const topKey = String(key).split('.')[0]
       if (!CONFIG_SET_ALLOWLIST.includes(topKey)) {
-        console.error(`[preview] refused config write to "${key}" — not in electron/config-allowlist.js`)
+        console.error(`[preview] refused config write to "${key}" — not in src/platform/configAllowlist.js`)
         return Promise.resolve({ error: 'forbidden key' })
       }
       setByPath(configStore, key, value)
@@ -322,7 +322,7 @@ window.winraid = {
 window.__winraidPreview = {
   streamUrl(connectionId, remotePath) {
     const encodedPath = remotePath.split('/').map(encodeURIComponent).join('/')
-    return `nas-stream://${connectionId}${encodedPath}`
+    return `http://nas-stream.localhost/${encodeURIComponent(connectionId)}${encodedPath}`
   },
 }
 

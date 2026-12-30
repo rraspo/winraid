@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::json;
 
-use super::ffmpeg::{FfmpegProbe, FFMPEG_WIN64_CANDIDATES};
+use super::ffmpeg::{FfmpegCandidate, FfmpegProbe};
 
 /// Where a local ffmpeg was found. Only a downloaded binary is the pinned
 /// build, so only its era is known without probing; a located or PATH one can
@@ -136,8 +136,13 @@ pub enum DownloadOutcome {
     Failed(String),
 }
 
-/// Tries [`super::ffmpeg::FFMPEG_WIN64_CANDIDATES`] in order until one
-/// downloads, extracts and runs.
+/// Tries `sources` (the shipped list is
+/// [`super::ffmpeg::FFMPEG_WIN64_CANDIDATES`]) in order until one downloads,
+/// matches its pinned SHA-256, extracts and runs.
+///
+/// - A source without a well-formed pin is skipped without a request. An
+///   archive whose digest differs from its pin fails that source before it is
+///   unpacked (`The downloaded archive does not match its pinned checksum`).
 ///
 /// - `cancel` already set: `Canceled` before any request. `cancel` set during
 ///   a download (or between candidates): `Canceled`, the chain stops at once
@@ -157,6 +162,7 @@ pub enum DownloadOutcome {
 /// - `on_progress` gets the fraction of the candidate being downloaded; a
 ///   failed candidate's bytes never carry over to the next.
 pub async fn download_ffmpeg<D: Downloader, E: Extractor, P: BinaryProbe>(
+    sources: &[FfmpegCandidate],
     data_dir: &Path,
     downloader: &D,
     extractor: &E,
@@ -175,11 +181,16 @@ pub async fn download_ffmpeg<D: Downloader, E: Extractor, P: BinaryProbe>(
     let extracted = folder.join("extract");
 
     let mut reasons: Vec<String> = Vec::new();
-    for url in FFMPEG_WIN64_CANDIDATES {
+    for source in sources {
+        let url = source.url;
+        if !is_sha256_hex(source.sha256) {
+            reasons.push(format!("{url}: No pinned checksum for this source"));
+            continue;
+        }
         if cancel.load(Ordering::SeqCst) {
             return DownloadOutcome::Canceled;
         }
-        let attempt = try_candidate(url, data_dir, (&archive, &extracted), downloader, extractor, probe, on_progress, cancel).await;
+        let attempt = try_candidate(source, data_dir, (&archive, &extracted), downloader, extractor, probe, on_progress, cancel).await;
         let _ = std::fs::remove_file(&archive);
         let _ = std::fs::remove_dir_all(&extracted);
         match attempt {
@@ -198,7 +209,7 @@ enum Attempt {
 
 #[allow(clippy::too_many_arguments)]
 async fn try_candidate<D: Downloader, E: Extractor, P: BinaryProbe>(
-    url: &str,
+    source: &FfmpegCandidate,
     data_dir: &Path,
     (archive, extracted): (&Path, &Path),
     downloader: &D,
@@ -207,10 +218,14 @@ async fn try_candidate<D: Downloader, E: Extractor, P: BinaryProbe>(
     on_progress: &mut (dyn FnMut(f64) + Send),
     cancel: &AtomicBool,
 ) -> Result<(PathBuf, Option<String>), Attempt> {
-    match downloader.fetch(url, archive, on_progress, cancel).await {
+    match downloader.fetch(source.url, archive, on_progress, cancel).await {
         Ok(()) => {}
         Err(FetchError::Canceled) => return Err(Attempt::Canceled),
         Err(FetchError::Failed(message)) => return Err(Attempt::Failed(message)),
+    }
+    let digest = file_sha256(archive).map_err(|error| Attempt::Failed(error.to_string()))?;
+    if !digest.eq_ignore_ascii_case(source.sha256) {
+        return Err(Attempt::Failed("The downloaded archive does not match its pinned checksum".to_string()));
     }
     let _ = std::fs::remove_dir_all(extracted);
     std::fs::create_dir_all(extracted).map_err(|error| Attempt::Failed(error.to_string()))?;
@@ -232,6 +247,29 @@ async fn try_candidate<D: Downloader, E: Extractor, P: BinaryProbe>(
         return Err(Attempt::Failed("The downloaded ffmpeg did not run".to_string()));
     }
     Ok((target, answer.version))
+}
+
+/// True for a 64-character hex string, the only shape a pin can take.
+fn is_sha256_hex(text: &str) -> bool {
+    text.len() == 64 && text.chars().all(|character| character.is_ascii_hexdigit())
+}
+
+/// The lowercase hex SHA-256 of a file, read in blocks.
+fn file_sha256(path: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 /// The first folder directly under `extracted` that holds `bin/ffmpeg.exe`.

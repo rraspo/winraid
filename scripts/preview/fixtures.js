@@ -1,6 +1,6 @@
 // Synthetic data for the renderer preview harness. Every value here is
 // invented — no real hostnames, credentials, or file contents — and shaped
-// to match what the app's IPC surface (electron/preload.js) actually
+// to match what the app's IPC surface (src/platform/preloadManifest.json) actually
 // returns, so the screens render with realistic-looking content instead of
 // empty states.
 //

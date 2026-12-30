@@ -47,8 +47,8 @@
     "channel": "window:maximized-changed"
   },
   {
-    "path": "getPathForFile",
-    "kind": "sync"
+    "path": "getPathsForFiles",
+    "kind": "async"
   },
   {
     "path": "cache.thumbSize",

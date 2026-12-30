@@ -309,6 +309,33 @@ describe('usePasteDrop — mergerfs root detection', () => {
     expect(window.winraid.queue.dropUpload).toHaveBeenCalledWith('conn2', '/media', ['C:\\fake\\file.png'])
   })
 
+  it('queues the resolved local paths of an Explorer drop', async () => {
+    window.winraid.getPathsForFiles.mockResolvedValue(['C:\\drop\\a.txt', 'C:\\drop\\folder'])
+    const { result } = renderHook(() => usePasteDrop(makeArgs()))
+    const files = [{ name: 'a.txt' }, { name: 'folder' }]
+
+    await act(() => result.current.handleExternalDrop(makeDragEvent({ types: ['Files'], files })))
+
+    expect(window.winraid.getPathsForFiles).toHaveBeenCalledWith(files)
+    expect(window.winraid.queue.dropUpload).toHaveBeenCalledWith('conn1', '/media', ['C:\\drop\\a.txt', 'C:\\drop\\folder'])
+  })
+
+  it('falls back to the URL payload when no local path resolves', async () => {
+    window.winraid.getPathsForFiles.mockResolvedValue([])
+    window.winraid.url.fetch.mockResolvedValue({ ok: true, mime: 'image/png', filename: 'x.png', bytes: new ArrayBuffer(4) })
+    const { result } = renderHook(() => usePasteDrop(makeArgs()))
+    const event = makeDragEvent({
+      types: ['Files', 'text/uri-list'],
+      data: { 'text/uri-list': 'https://example.com/x.png' },
+      files: [{ name: 'x.png' }],
+    })
+
+    await act(() => result.current.handleExternalDrop(event))
+
+    expect(window.winraid.queue.dropUpload).not.toHaveBeenCalled()
+    expect(window.winraid.url.fetch).toHaveBeenCalledWith('https://example.com/x.png')
+  })
+
   it('still warns and blocks writes for a genuine mergerfs root', async () => {
     window.winraid.remote.readFile.mockResolvedValue({ ok: true, content: MERGERFS_MOUNTS })
 

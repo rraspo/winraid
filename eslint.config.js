@@ -6,17 +6,6 @@ import globals from 'globals'
 export default [
   { ignores: ['node_modules', 'out', 'dist', 'release'] },
 
-  // Electron main process + helpers
-  {
-    files: ['electron/**/*.js'],
-    ...js.configs.recommended,
-    languageOptions: {
-      globals: { ...globals.node },
-      ecmaVersion: 2022,
-      sourceType: 'module',
-    },
-  },
-
   // Renderer preview harness — Node build/shoot scripts plus a browser
   // bridge script, so both global sets apply. Scoped to scripts/preview
   // rather than all of scripts/ so pre-existing release/clean scripts (never

@@ -3,11 +3,11 @@ import { describe, it, expect } from 'vitest'
 import { readdirSync, readFileSync, statSync } from 'fs'
 import { join, dirname } from 'path'
 import { fileURLToPath } from 'url'
-import { CONFIG_SET_ALLOWLIST } from './config-allowlist.js'
+import { CONFIG_SET_ALLOWLIST } from './configAllowlist.js'
 
 // Contract under test — every setting the app offers can actually be saved.
 //
-// Writes from the renderer are checked against an allowlist in main, and a
+// Writes from the renderer are checked against an allowlist by the backend, and a
 // key that is not on it is refused. The refusal is a return value nobody
 // reads, so a setting whose key was never added to the list looks completely
 // normal: the control moves, the screen updates, and the value is gone on
@@ -18,7 +18,7 @@ import { CONFIG_SET_ALLOWLIST } from './config-allowlist.js'
 // be on it. This test fails the moment a new setting is added without one.
 
 const here = dirname(fileURLToPath(import.meta.url))
-const rendererRoot = join(here, '..', 'src')
+const rendererRoot = join(here, '..')
 
 function sourceFiles(dir, found = []) {
   for (const name of readdirSync(dir)) {

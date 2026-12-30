@@ -7,7 +7,7 @@ on:
 
 jobs:
   # Fast feedback: lint + full vitest suite on Linux. The suite is pure
-  # logic/jsdom — no Electron binary is exercised — so it runs anywhere.
+  # logic/jsdom, so it runs anywhere.
   linux:
     runs-on: ubuntu-latest
     steps:
@@ -59,37 +59,27 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
         working-directory: src-tauri
 
-  # A pushed tag ships straight to the auto-updater, so prove the packaged app
-  # builds and opens a window before a milestone PR can merge.
+  # A pushed tag ships straight to the auto-updater, so prove the installer
+  # builds before a milestone PR can merge. Unsigned: the update signature is
+  # only switched on by tauri.release.conf.json in the release workflow, so no
+  # key is needed here. This proves the bundle is produced, not that the window
+  # opens; cargo test in the tauri job covers the backend.
   package:
     if: github.event_name == 'pull_request'
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
       - run: npm ci
-      - run: npm run build
-      - run: npm run clean:gyp
-      - run: npx electron-builder --win --publish never
-      - name: Launch the packaged app and wait for its window
+      - run: npx tauri build --ci
+      - name: List the installer
         shell: pwsh
-        run: |
-          Get-ChildItem release/*.exe, release/latest.yml | Format-Table Name, Length
-          $app = Start-Process release/win-unpacked/WinRaid.exe -ArgumentList '--remote-debugging-port=9333' -PassThru
-          $deadline = (Get-Date).AddSeconds(90)
-          $page = $null
-          while (-not $page -and (Get-Date) -lt $deadline) {
-            if ($app.HasExited) { throw "WinRaid exited on launch with code $($app.ExitCode)" }
-            try {
-              $targets = Invoke-RestMethod http://127.0.0.1:9333/json/list -TimeoutSec 5
-              $page = $targets | Where-Object { $_.type -eq 'page' -and $_.url -like '*index.html*' } | Select-Object -First 1
-            } catch { }
-            if (-not $page) { Start-Sleep -Seconds 1 }
-          }
-          if (-not $page) { throw 'WinRaid opened no window within 90 seconds' }
-          Write-Output "Window open: $($page.title) $($page.url)"
-          Stop-Process -Id $app.Id -Force
+        run: Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe | Format-Table Name, Length
