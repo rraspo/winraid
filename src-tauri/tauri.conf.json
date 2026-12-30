@@ -30,7 +30,6 @@
   },
   "bundle": {
     "active": true,
-    "createUpdaterArtifacts": true,
     "targets": ["nsis"],
     "icon": [
       "../assets/winraid_icon_32x32.png",

@@ -42,12 +42,13 @@ jobs:
       # The signing key lives only in the repository secrets and is read by the
       # build step alone. tauri build signs the installer with it; the installed
       # app refuses any update that does not verify against the public key in
-      # src-tauri/tauri.conf.json.
+      # src-tauri/tauri.conf.json. The update signature is produced only here:
+      # tauri.release.conf.json turns it on, so dev builds need no key.
       - name: Build the signed Windows installer
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npx tauri build
+        run: npx tauri build --config src-tauri/tauri.release.conf.json
       # Give the installer the name users already know, then write the two
       # update feeds that point at it.
       - name: Collect the release files
