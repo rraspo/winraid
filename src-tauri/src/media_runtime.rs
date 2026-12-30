@@ -32,7 +32,7 @@ use crate::media::edits::{
     EditRequest, LocalEdit, RemoteUpload,
 };
 use crate::media::ffmpeg::{
-    parse_ffmpeg_probe, parse_video_frame_rate, probe_ffmpeg_command, shell_from_args, stream_probe_args, FfmpegProbe,
+    parse_ffmpeg_probe, parse_video_frame_rate, probe_ffmpeg_command, shell_from_args, stream_probe_args, FfmpegProbe, FFMPEG_WIN64_CANDIDATES,
 };
 use crate::media::ffmpeg_host::{exec_with_timeout, FfmpegHost, FfmpegRun, ProgressReader, ProgressSink, RunnerError};
 use crate::media::frame_cache::{decode_ipc_bytes, frame_reply, load_video_frame, save_video_frame};
@@ -722,7 +722,7 @@ pub async fn trim_download_ffmpeg(app: AppHandle, media: State<'_, MediaState>) 
     let mut on_progress = move |fraction: f64| {
         let _ = progress_app.emit("trim:download-progress", fraction);
     };
-    let outcome = download_ffmpeg(&media.user_data, &HttpDownloader, &ZipExtractor, &LocalProbe, &mut on_progress, &cancel).await;
+    let outcome = download_ffmpeg(&FFMPEG_WIN64_CANDIDATES, &media.user_data, &HttpDownloader, &ZipExtractor, &LocalProbe, &mut on_progress, &cancel).await;
     *media.download_cancel.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 
     match &outcome {

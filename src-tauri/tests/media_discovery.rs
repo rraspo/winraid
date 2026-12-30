@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 use serde_json::json;
 use winraid_lib::media::discovery::*;
-use winraid_lib::media::ffmpeg::{FfmpegProbe, FFMPEG_PINNED_VERSION, FFMPEG_WIN64_CANDIDATES};
+use winraid_lib::media::ffmpeg::{FfmpegCandidate, FfmpegProbe, FFMPEG_PINNED_VERSION};
 
 fn available(version: &str) -> FfmpegProbe {
     FfmpegProbe { available: true, version: Some(version.to_string()) }
@@ -208,8 +208,19 @@ impl Extractor for Unzip {
     }
 }
 
+/// The SHA-256 of the bytes [`Network`] writes for a successful fetch.
+const ZIP_SHA256: &str = "4a70fe9aa6436e02c2dea340fbd1e352e4ef2d8ce6ca52ad25d4b95471fc8bf2";
+
+/// Three pinned sources, so the fall-through rules stay covered whatever the
+/// shipped list holds.
+const SOURCES: [FfmpegCandidate; 3] = [
+    FfmpegCandidate { url: "https://example.test/first.zip", sha256: ZIP_SHA256 },
+    FfmpegCandidate { url: "https://example.test/second.zip", sha256: ZIP_SHA256 },
+    FfmpegCandidate { url: "https://example.test/third.zip", sha256: ZIP_SHA256 },
+];
+
 fn first_url() -> &'static str {
-    FFMPEG_WIN64_CANDIDATES[0]
+    SOURCES[0].url
 }
 
 fn leftovers(data_dir: &Path) -> Vec<String> {
@@ -228,10 +239,21 @@ async fn download(
     probes: &Probes,
     cancel: &AtomicBool,
 ) -> (DownloadOutcome, Vec<f64>) {
+    download_from(&SOURCES, data_dir, network, unzip, probes, cancel).await
+}
+
+async fn download_from(
+    sources: &[FfmpegCandidate],
+    data_dir: &Path,
+    network: &Network,
+    unzip: &Unzip,
+    probes: &Probes,
+    cancel: &AtomicBool,
+) -> (DownloadOutcome, Vec<f64>) {
     let mut fractions = Vec::new();
     let outcome = {
         let mut on_progress = |fraction: f64| fractions.push(fraction);
-        download_ffmpeg(data_dir, network, unzip, probes, &mut on_progress, cancel).await
+        download_ffmpeg(sources, data_dir, network, unzip, probes, &mut on_progress, cancel).await
     };
     (outcome, fractions)
 }
@@ -264,7 +286,7 @@ async fn the_archive_and_the_extract_folder_are_removed_after_a_success() {
 #[tokio::test]
 async fn a_source_answering_404_falls_through_to_the_next() {
     let data = tempfile::tempdir().unwrap();
-    let second = FFMPEG_WIN64_CANDIDATES[1];
+    let second = SOURCES[1].url;
     let network = Network::new(&[(first_url(), Fetch::Http(404)), (second, Fetch::Succeeds { chunks: vec![1.0] })]);
     let probes = Probes::new(&[(&downloaded_ffmpeg_path(data.path()).to_string_lossy(), available("8.1.2"))]);
     let (outcome, _) = download(data.path(), &network, &Unzip::with_binary(), &probes, &AtomicBool::new(false)).await;
@@ -276,18 +298,18 @@ async fn a_source_answering_404_falls_through_to_the_next() {
 #[tokio::test]
 async fn an_archive_that_will_not_unpack_falls_through() {
     let data = tempfile::tempdir().unwrap();
-    let all = FFMPEG_WIN64_CANDIDATES.map(|url| (url, Fetch::Succeeds { chunks: vec![] }));
+    let all = SOURCES.map(|source| (source.url, Fetch::Succeeds { chunks: vec![] }));
     let network = Network::new(&all);
     let (outcome, _) = download(data.path(), &network, &Unzip::failing(), &Probes::new(&[]), &AtomicBool::new(false)).await;
 
     assert!(matches!(outcome, DownloadOutcome::Failed(_)));
-    assert_eq!(network.requested().len(), FFMPEG_WIN64_CANDIDATES.len());
+    assert_eq!(network.requested().len(), SOURCES.len());
 }
 
 #[tokio::test]
 async fn an_archive_with_no_binary_in_it_falls_through() {
     let data = tempfile::tempdir().unwrap();
-    let all = FFMPEG_WIN64_CANDIDATES.map(|url| (url, Fetch::Succeeds { chunks: vec![] }));
+    let all = SOURCES.map(|source| (source.url, Fetch::Succeeds { chunks: vec![] }));
     let (outcome, _) = download(data.path(), &Network::new(&all), &Unzip::without_binary(), &Probes::new(&[]), &AtomicBool::new(false)).await;
     match outcome {
         DownloadOutcome::Failed(message) => assert!(message.contains("ffmpeg.exe not found in the downloaded archive"), "{message}"),
@@ -298,7 +320,7 @@ async fn an_archive_with_no_binary_in_it_falls_through() {
 #[tokio::test]
 async fn a_binary_that_does_not_run_falls_through() {
     let data = tempfile::tempdir().unwrap();
-    let all = FFMPEG_WIN64_CANDIDATES.map(|url| (url, Fetch::Succeeds { chunks: vec![] }));
+    let all = SOURCES.map(|source| (source.url, Fetch::Succeeds { chunks: vec![] }));
     let (outcome, _) = download(data.path(), &Network::new(&all), &Unzip::with_binary(), &Probes::new(&[]), &AtomicBool::new(false)).await;
     match outcome {
         DownloadOutcome::Failed(message) => assert!(message.contains("The downloaded ffmpeg did not run"), "{message}"),
@@ -314,8 +336,8 @@ async fn every_source_failing_lists_each_one_with_its_reason() {
 
     let DownloadOutcome::Failed(message) = outcome else { panic!("expected a failure") };
     let mut expected = String::from("Every ffmpeg download source failed:");
-    for url in FFMPEG_WIN64_CANDIDATES {
-        expected.push_str(&format!("\n{url}: Download failed (HTTP 404)"));
+    for source in SOURCES {
+        expected.push_str(&format!("\n{}: Download failed (HTTP 404)", source.url));
     }
     assert_eq!(message, expected);
 }
@@ -323,7 +345,7 @@ async fn every_source_failing_lists_each_one_with_its_reason() {
 #[tokio::test]
 async fn a_failed_attempt_leaves_nothing_behind() {
     let data = tempfile::tempdir().unwrap();
-    let all = FFMPEG_WIN64_CANDIDATES.map(|url| (url, Fetch::Succeeds { chunks: vec![] }));
+    let all = SOURCES.map(|source| (source.url, Fetch::Succeeds { chunks: vec![] }));
     download(data.path(), &Network::new(&all), &Unzip::with_binary(), &Probes::new(&[]), &AtomicBool::new(false)).await;
     assert!(leftovers(data.path()).is_empty(), "{:?}", leftovers(data.path()));
 }
@@ -354,7 +376,7 @@ async fn a_cancel_that_is_already_set_makes_no_request() {
 async fn progress_is_the_current_sources_and_does_not_carry_over() {
     let data = tempfile::tempdir().unwrap();
     // The first source delivers most of its bytes, then fails to unpack.
-    let second = FFMPEG_WIN64_CANDIDATES[1];
+    let second = SOURCES[1].url;
     let network = Network::new(&[
         (first_url(), Fetch::Succeeds { chunks: vec![0.6, 0.9] }),
         (second, Fetch::Succeeds { chunks: vec![0.1, 1.0] }),
@@ -375,6 +397,46 @@ async fn an_older_download_in_the_folder_is_replaced() {
     let probes = Probes::new(&[(&downloaded_ffmpeg_path(data.path()).to_string_lossy(), available("8.1.2"))]);
     download(data.path(), &network, &Unzip::with_binary(), &probes, &AtomicBool::new(false)).await;
     assert_eq!(std::fs::read(downloaded_ffmpeg_path(data.path())).unwrap(), b"exe");
+}
+
+
+#[tokio::test]
+async fn an_archive_that_does_not_match_its_pin_is_refused_before_unpacking() {
+    let data = tempfile::tempdir().unwrap();
+    let tampered = [FfmpegCandidate { url: "https://example.test/first.zip", sha256: "0".repeat(64).leak() }];
+    let network = Network::new(&[(first_url(), Fetch::Succeeds { chunks: vec![] })]);
+    let unzip = Unzip::with_binary();
+    let probes = Probes::new(&[(&downloaded_ffmpeg_path(data.path()).to_string_lossy(), available("8.1.2"))]);
+    let (outcome, _) = download_from(&tampered, data.path(), &network, &unzip, &probes, &AtomicBool::new(false)).await;
+
+    match outcome {
+        DownloadOutcome::Failed(message) => assert!(message.contains("does not match its pinned checksum"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(*unzip.extracted.lock().unwrap(), 0, "a mismatching archive is never unpacked");
+    assert!(leftovers(data.path()).is_empty(), "{:?}", leftovers(data.path()));
+}
+
+#[tokio::test]
+async fn a_source_without_a_pin_is_never_requested() {
+    let data = tempfile::tempdir().unwrap();
+    let unpinned = [FfmpegCandidate { url: "https://example.test/first.zip", sha256: "" }, SOURCES[1]];
+    let network = Network::new(&[(first_url(), Fetch::Succeeds { chunks: vec![] }), (SOURCES[1].url, Fetch::Succeeds { chunks: vec![] })]);
+    let probes = Probes::new(&[(&downloaded_ffmpeg_path(data.path()).to_string_lossy(), available("8.1.2"))]);
+    let (outcome, _) = download_from(&unpinned, data.path(), &network, &Unzip::with_binary(), &probes, &AtomicBool::new(false)).await;
+
+    assert!(matches!(&outcome, DownloadOutcome::Done { source, .. } if source == SOURCES[1].url), "{outcome:?}");
+    assert_eq!(network.requested(), [SOURCES[1].url]);
+}
+
+#[tokio::test]
+async fn the_pin_is_compared_without_regard_to_letter_case() {
+    let data = tempfile::tempdir().unwrap();
+    let upper = [FfmpegCandidate { url: "https://example.test/first.zip", sha256: ZIP_SHA256.to_uppercase().leak() }];
+    let network = Network::new(&[(first_url(), Fetch::Succeeds { chunks: vec![] })]);
+    let probes = Probes::new(&[(&downloaded_ffmpeg_path(data.path()).to_string_lossy(), available("8.1.2"))]);
+    let (outcome, _) = download_from(&upper, data.path(), &network, &Unzip::with_binary(), &probes, &AtomicBool::new(false)).await;
+    assert!(matches!(outcome, DownloadOutcome::Done { .. }), "{outcome:?}");
 }
 
 // ---------------------------------------------------------------------------

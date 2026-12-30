@@ -9,13 +9,23 @@ use crate::remote::shell_quote::{sh_quote, ShellQuoteError};
 /// [`FFMPEG_WIN64_CANDIDATES`] carries this version.
 pub const FFMPEG_PINNED_VERSION: &str = "8.1.2";
 
-/// Where the local ffmpeg is downloaded from, in order: the project's own
-/// mirror, a dated autobuild, a versioned package. Never a moving alias.
-pub const FFMPEG_WIN64_CANDIDATES: [&str; 3] = [
-    "https://github.com/rraspo/winraid-deps/releases/download/ffmpeg-8.1.2/ffmpeg-8.1.2-win64-ffmpeg-only.zip",
-    "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-08-16-13-00/ffmpeg-n8.1.2-44-g7c533d0f86-win64-gpl-8.1.zip",
-    "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-8.1.2-essentials_build.zip",
-];
+/// One place the local ffmpeg can be downloaded from, with the SHA-256 its
+/// archive must have. A source is only ever used with a pin: the archive's
+/// binary is run afterwards, so an unverified download would run anything the
+/// server returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FfmpegCandidate {
+    pub url: &'static str,
+    /// Lowercase or uppercase hex SHA-256 of the archive.
+    pub sha256: &'static str,
+}
+
+/// Where the local ffmpeg is downloaded from: the project's own mirror of a
+/// fixed release, pinned to its digest. Never a moving alias.
+pub const FFMPEG_WIN64_CANDIDATES: [FfmpegCandidate; 1] = [FfmpegCandidate {
+    url: "https://github.com/rraspo/winraid-deps/releases/download/ffmpeg-8.1.2/ffmpeg-8.1.2-win64-ffmpeg-only.zip",
+    sha256: "ec6343bcab48d94f1c477bdefdcc7f2118a71cb5fe64814f9f45688581969f59",
+}];
 
 /// How far either side of a cut point the frame probe reads.
 pub const FRAME_PROBE_MARGIN: f64 = 0.5;
