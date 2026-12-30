@@ -9,6 +9,7 @@ pub mod activity_format;
 pub mod autostart;
 pub mod clock;
 pub mod logger;
+pub mod memory;
 pub mod notifications;
 pub mod renderer_log;
 pub mod system;
