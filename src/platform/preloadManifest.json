@@ -122,6 +122,11 @@
     "command": "image_context_menu"
   },
   {
+    "path": "onImageDownloadRequested",
+    "kind": "on",
+    "channel": "image:download-requested"
+  },
+  {
     "path": "url.fetch",
     "kind": "invoke",
     "channel": "url:fetch",

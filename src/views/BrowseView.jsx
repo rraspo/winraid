@@ -96,6 +96,17 @@ export default function BrowseView({
     handleExternalDrop,
   } = browse
 
+  // The native image menu's Download item arrives as an event. Only the tab
+  // that has the preview open answers it, so tabs on the same connection do
+  // not each open a Save dialog.
+  useEffect(() => {
+    if (!active || !showQuickLook || !selectedId) return undefined
+    return window.winraid?.onImageDownloadRequested?.(({ connectionId, remotePath }) => {
+      if (connectionId !== selectedId || typeof remotePath !== 'string') return
+      return handleDownload(remotePath, remotePath.split('/').pop(), false)
+    })
+  }, [active, showQuickLook, selectedId, handleDownload])
+
   // Tells the tab strip which folder this tab is showing, so files dragged
   // from another tab and dropped on this tab's header land here.
   useEffect(() => {

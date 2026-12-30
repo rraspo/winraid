@@ -90,6 +90,7 @@ window.winraid = {
   selectFolder: () => Promise.resolve(null),
   selectDownloadPath: () => Promise.resolve(null),
   showImageContextMenu: () => Promise.resolve({ ok: true }),
+  onImageDownloadRequested: () => () => {},
 
   url: {
     fetch: () => Promise.resolve({ ok: false, error: 'URL fetch is not available in the preview harness' }),
