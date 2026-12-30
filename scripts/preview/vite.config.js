@@ -1,7 +1,7 @@
 // Standalone Vite config for running the React renderer alone, outside
-// Electron, in a plain browser — see the "Preview the renderer in a
-// browser" section of the README. Mirrors the renderer section of
-// electron.vite.config.js (same root, alias, React plugin) and adds:
+// the Tauri window, in a plain browser — see the "Preview the renderer in a
+// browser" section of the README. Mirrors
+// vite.tauri.config.js (same root, alias, React plugin) and adds:
 //   - a fixed dev-server address so scripts/preview/shoot.mjs can find it
 //   - a plugin that injects the preview bridge (window.winraid stand-in)
 //     before /src/main.jsx, so it installs before React mounts

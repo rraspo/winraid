@@ -83,7 +83,7 @@ describe('DragGhost', () => {
     )
     const img = container.querySelector('img')
     expect(img).not.toBeNull()
-    expect(img.getAttribute('src')).toBe('nas-stream://conn-abc/photos/pic.jpg?thumb=1')
+    expect(img.getAttribute('src')).toBe('http://nas-stream.localhost/conn-abc/photos/pic.jpg?thumb=1')
   })
 
   it('does not render an <img> for video files (img cannot render video streams; uses Film icon)', () => {

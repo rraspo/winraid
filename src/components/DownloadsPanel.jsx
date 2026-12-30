@@ -9,7 +9,7 @@ import styles from './DownloadsPanel.module.css'
 // stays until dismissed, so its reason is not missed.
 const CLEAR_AFTER_MS = 8000
 
-// Downloads run as background jobs in the main process (electron/downloads.js).
+// Downloads run as background jobs in the backend (src-tauri/src/remote/downloads.rs).
 // This panel is mounted once at the app root, so a job keeps showing its
 // progress whichever screen is open, and the rest of the app stays usable.
 export default function DownloadsPanel() {

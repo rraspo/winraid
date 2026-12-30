@@ -1,10 +1,12 @@
-// window.winraid for the Tauri shell. Same method names and call shapes as
-// electron/preload.js, generated from it (see preloadManifest.json): every
-// invoke-style call becomes invoke('<domain>_<name>', { args: [...] }) and
-// every on* subscription becomes a Tauri listen() that hands back a
-// synchronous unsubscribe, exactly like the preload helper.
+// window.winraid for the Tauri shell. preloadManifest.json is the contract
+// between the renderer and the Rust commands: one entry per method, naming its
+// path on window.winraid, its kind and its channel. Adding a method means
+// adding an entry there, a Rust command of the same name, and the command to
+// PORTED in src-tauri/src/commands.rs. Every invoke-style call becomes
+// invoke('<domain>_<name>', { args: [...] }) and every on* subscription becomes
+// a Tauri listen() that hands back a synchronous unsubscribe.
 //
-// A command the Rust side has not ported yet rejects with
+// A command the Rust side does not answer rejects with
 // { code: 'NOT_PORTED', message }. The shim shows that message as a toast
 // (once per command per session) and still rejects, so callers keep their
 // own error handling.

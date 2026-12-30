@@ -129,7 +129,7 @@ describe('Thumbnail — PDF first page in grid', () => {
     await flush()
 
     const source = openPdf.mock.calls[0][0]
-    expect(source.url).toBe('nas-stream://c1/docs/report%20%231.pdf?v=1760000000000')
+    expect(source.url).toBe('http://nas-stream.localhost/c1/docs/report%20%231.pdf?v=1760000000000')
     expect(source.disableAutoFetch).toBe(true)
     expect(source.disableStream).toBe(true)
     expect(pdfDocument.getPage).toHaveBeenCalledWith(1)

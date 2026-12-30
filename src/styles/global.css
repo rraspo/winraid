@@ -20,7 +20,7 @@
 
 html {
   height: 100%;
-  /* Prevent rubber-band scrolling in Electron */
+  /* Prevent rubber-band scrolling in the webview */
   overflow: hidden;
 }
 

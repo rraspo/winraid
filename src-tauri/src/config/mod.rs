@@ -37,7 +37,7 @@ pub use validation::validate_remote_path;
 /// only the backend owns) is refused by [`Config::set_from_renderer`].
 ///
 /// Identical, entry for entry, to `CONFIG_SET_ALLOWLIST` in
-/// `electron/config-allowlist.js`.
+/// `src/platform/configAllowlist.js`.
 pub const CONFIG_SET_ALLOWLIST: &[&str] = &[
     "localFolder",
     "operation",

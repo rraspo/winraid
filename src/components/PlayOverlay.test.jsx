@@ -205,7 +205,7 @@ describe('PlayOverlay wall', () => {
     expect(tile.getAttribute('data-type')).toBe('image')
     const img = tile.querySelector('img')
     expect(img).toBeTruthy()
-    expect(img.getAttribute('src')).toMatch(/^nas-stream:\/\/c1\/photos\/a\.jpg\?thumb=1/)
+    expect(img.getAttribute('src')).toMatch(/^http:\/\/nas-stream\.localhost\/c1\/photos\/a\.jpg\?thumb=1/)
   })
 
   it('video tiles are marked as video and open a player, not an image', async () => {
@@ -217,7 +217,7 @@ describe('PlayOverlay wall', () => {
     await open('clip.mp4')
     const player = viewer().querySelector('video')
     expect(player).toBeTruthy()
-    expect(player.getAttribute('src')).toBe('nas-stream://c1/photos/clip.mp4')
+    expect(player.getAttribute('src')).toBe('http://nas-stream.localhost/c1/photos/clip.mp4')
     expect(viewer().querySelector('img')).toBeNull()
   })
 
@@ -567,8 +567,8 @@ describe('PlayOverlay viewer', () => {
       await waitFor(() => expect(window.winraid.cache.invalidateFile).toHaveBeenCalledWith('c1', '/photos/a.jpg'))
       fireEvent.keyDown(window, { key: 'Escape' })
       await waitFor(() => expect(tileImageSrc('a.jpg')).not.toBe(srcBefore))
-      expect(tileImageSrc('a.jpg')).toMatch(/^nas-stream:\/\/c1\/photos\/a\.jpg\?thumb=1/)
-      expect(tileImageSrc('b.jpg')).toMatch(/^nas-stream:\/\/c1\/photos\/b\.jpg\?thumb=1$/)
+      expect(tileImageSrc('a.jpg')).toMatch(/^http:\/\/nas-stream\.localhost\/c1\/photos\/a\.jpg\?thumb=1/)
+      expect(tileImageSrc('b.jpg')).toMatch(/^http:\/\/nas-stream\.localhost\/c1\/photos\/b\.jpg\?thumb=1$/)
     } finally {
       document.createElement = originalCreateElement
     }

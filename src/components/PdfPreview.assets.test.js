@@ -8,13 +8,13 @@ const read = (relative) => readFileSync(resolve(import.meta.dirname, '../..', re
 // ship them and the packaged CSP must let the worker run the wasm decoders.
 describe('pdf.js assets in the build', () => {
   it('registers the asset plugin in the renderer build', () => {
-    const config = read('electron.vite.config.js')
+    const config = read('vite.tauri.config.js')
     expect(config).toContain('pdfjsAssets')
-    expect(config).toMatch(/renderer:[\s\S]*plugins:\s*\[react\(\),\s*pdfjsAssets\(\)\]/)
+    expect(config).toMatch(/plugins:\s*\[react\(\),\s*pdfjsAssets\(\)\]/)
   })
 
-  it('allows wasm compilation in the packaged CSP', () => {
-    const main = read('electron/main.js')
-    expect(main).toMatch(/"script-src 'self' 'wasm-unsafe-eval'; "/)
+  it('allows wasm compilation in the CSP', () => {
+    const scriptSrc = /script-src\s+([^;]*);/.exec(read('index.html'))[1]
+    expect(scriptSrc).toMatch(/'wasm-unsafe-eval'|'unsafe-eval'/)
   })
 })
