@@ -13,6 +13,7 @@
 const { execSync } = require('child_process')
 const fs = require('fs')
 const path = require('path')
+const { stampTauriVersion } = require('./tauri-version')
 const { assertReleasable, assertQualityGate, assertWhatsNewCurrent } = require('./release-guards')
 
 const root = path.resolve(__dirname, '..')
@@ -114,7 +115,9 @@ const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))
 pkg.version = releaseVer
 fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n')
 
-run('git add package.json')
+// The Tauri shell's version files follow, or the installer would keep the old number.
+const stamped = stampTauriVersion(root, releaseVer)
+run(`git add package.json ${stamped.join(' ')}`)
 try {
   runSilent('git diff --cached --quiet')
 } catch {

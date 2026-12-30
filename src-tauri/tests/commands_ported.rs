@@ -1,5 +1,4 @@
-//! Every command the renderer can invoke is ported, except the two updater
-//! commands. The list of channels is `src/platform/preloadManifest.json`,
+//! Every command the renderer can invoke is ported. The list of channels is `src/platform/preloadManifest.json`,
 //! generated from `electron/preload.js`; `commands::PORTED` is what the
 //! Tauri build answers instead of `NOT_PORTED`, and the handler list in
 //! `src/lib.rs` is what actually answers.
@@ -11,10 +10,6 @@ use winraid_lib::commands::PORTED;
 
 const MANIFEST: &str = include_str!("../../src/platform/preloadManifest.json");
 const LIB_SOURCE: &str = include_str!("../src/lib.rs");
-
-/// Commands that stay unported on purpose: the updater is replaced by the
-/// Tauri updater and is a separate piece of work.
-const LEFT_OUT: [&str; 2] = ["update_check", "update_install"];
 
 fn invoke_commands() -> BTreeSet<String> {
     let entries: Vec<Value> = serde_json::from_str(MANIFEST).expect("the manifest is JSON");
@@ -38,10 +33,9 @@ fn registered_handlers() -> BTreeSet<String> {
 }
 
 #[test]
-fn every_invoke_channel_except_the_updater_is_ported() {
+fn every_invoke_channel_is_ported() {
     let missing: Vec<String> = invoke_commands()
         .into_iter()
-        .filter(|command| !LEFT_OUT.contains(&command.as_str()))
         .filter(|command| !PORTED.contains(&command.as_str()))
         .collect();
     assert!(missing.is_empty(), "still NOT_PORTED: {missing:?}");
