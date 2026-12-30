@@ -1,7 +1,7 @@
 # Thin wrapper — all logic lives in scripts/*.js and package.json.
 # Works in any shell where make + node are available.
 
-.PHONY: dev build test lint release tag dist version clean help major minor patch
+.PHONY: dev build test lint release tag version clean help major minor patch
 
 # No-op targets so "make release minor" works
 major minor patch:
@@ -19,28 +19,25 @@ endif
 .DEFAULT_GOAL := help
 
 help:
-	@node -e "console.log(['','  WinRaid','','  Dev','    make dev            Start electron-vite dev server','    make build          Build renderer + main','    make test           Run Vitest unit tests','    make lint           Run ESLint','','  Release (CI builds + publishes on the pushed v* tag)','    make release              Lint+test gate, bump patch, tag, push','    make release minor        Bump minor version','    make release major        Bump major version','    make tag                  Bump, tag, push (no quality gate)','    make dist                 Build installer locally (smoke test)','','  Helpers','    make version        Show latest release tag','    make clean          Remove build output',''].join('\n'))"
+	@node -e "console.log(['','  WinRaid','','  Dev','    make dev            Run the app with hot reload (tauri dev)','    make build          Build the installer locally (tauri build; smoke test only, CI publishes)','    make test           Run Vitest unit tests','    make lint           Run ESLint','','  Release (CI builds + publishes on the pushed v* tag)','    make release              Lint+test gate, bump patch, tag, push','    make release minor        Bump minor version','    make release major        Bump major version','    make tag                  Bump, tag, push (no quality gate)','','  Helpers','    make version        Show latest release tag','    make clean          Remove build output',''].join('\n'))"
 
 dev:
-	npx electron-vite dev
+	npx tauri dev
 
 build:
-	npx electron-vite build
+	npx tauri build
 
 test:
 	npx vitest run
 
 lint:
-	npx eslint src electron
+	npx eslint src scripts
 
 release:
 	node scripts/release.js $(BUMP)
 
 tag:
 	node scripts/tag.js $(BUMP)
-
-dist:
-	npm run dist
 
 version:
 	node scripts/version.js
