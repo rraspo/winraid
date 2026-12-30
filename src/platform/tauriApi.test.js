@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { buildTauriApi, NOT_PORTED } from './tauriApi'
 import manifest from './preloadManifest.json'
 
@@ -88,11 +88,64 @@ describe('invoke mapping', () => {
     const { api } = makeApi()
     await expect(api.window.isMaximized()).resolves.toBe('ok')
   })
+})
 
-  it('getPathForFile is synchronous and does not call the backend', () => {
+describe('getPathsForFiles', () => {
+  const files = [{ name: 'a.txt' }]
+  let post
+
+  function replyFor(listen) {
+    return listen.mock.calls.find(([channel]) => channel === 'file-paths')[1]
+  }
+
+  beforeEach(() => {
+    post = vi.fn()
+    window.chrome = { webview: { postMessageWithAdditionalObjects: post } }
+  })
+  afterEach(() => {
+    delete window.chrome
+    vi.useRealTimers()
+  })
+
+  it('resolves [] without calling the backend when WebView2 cannot post objects', async () => {
+    delete window.chrome
     const { api, invoke } = makeApi()
-    expect(api.getPathForFile({ name: 'a.txt' })).toBe('')
+    await expect(api.getPathsForFiles(files)).resolves.toEqual([])
     expect(invoke).not.toHaveBeenCalled()
+  })
+
+  it('posts the files with a request id and resolves the paths from the matching reply', async () => {
+    const { api, listen } = makeApi()
+    const pending = api.getPathsForFiles(files)
+    await Promise.resolve()
+    const [message, sent] = post.mock.calls[0]
+    const { kind, id } = JSON.parse(message)
+    expect(kind).toBe('winraid-file-paths')
+    expect(sent).toBe(files)
+    const handler = replyFor(listen)
+    handler({ payload: { id: 'someone-else', paths: ['X:\\no'] } })
+    handler({ payload: { id, paths: ['C:\\drop\\a.txt'] } })
+    await expect(pending).resolves.toEqual(['C:\\drop\\a.txt'])
+  })
+
+  it('stops listening once answered', async () => {
+    const unlisten = vi.fn()
+    const listen = vi.fn().mockResolvedValue(unlisten)
+    const { api } = makeApi({ listen })
+    const pending = api.getPathsForFiles(files)
+    await Promise.resolve()
+    const { id } = JSON.parse(post.mock.calls[0][0])
+    replyFor(listen)({ payload: { id, paths: [] } })
+    await pending
+    expect(unlisten).toHaveBeenCalled()
+  })
+
+  it('resolves [] after the timeout when no reply arrives', async () => {
+    vi.useFakeTimers()
+    const { api } = makeApi()
+    const pending = api.getPathsForFiles(files)
+    await vi.advanceTimersByTimeAsync(5100)
+    await expect(pending).resolves.toEqual([])
   })
 })
 

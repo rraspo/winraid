@@ -25,6 +25,43 @@ function setPath(target, path, value) {
   node[parts.at(-1)] = value
 }
 
+const FILE_PATHS_TIMEOUT_MS = 5000
+
+/**
+ * Maps dropped DOM File objects to their local paths. WebView2 is the only
+ * route: the page posts the files to the host as additional objects, and the
+ * host answers with a 'file-paths' event carrying the same request id. Tauri's
+ * own drag-drop handler stays off because it breaks in-page drag and drop.
+ * Resolves [] when the bridge is missing or the host does not answer in time.
+ */
+function pathsForFiles(files, listen) {
+  const post = window.chrome?.webview?.postMessageWithAdditionalObjects
+  if (typeof post !== 'function') return Promise.resolve([])
+  return new Promise((resolve) => {
+    const id = crypto.randomUUID()
+    let unlisten = null
+    let done = false
+    const finish = (paths) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      if (unlisten) unlisten()
+      resolve(paths)
+    }
+    const timer = setTimeout(() => finish([]), FILE_PATHS_TIMEOUT_MS)
+    listen('file-paths', (event) => {
+      if (event.payload?.id === id) finish(Array.isArray(event.payload.paths) ? event.payload.paths : [])
+    }).then((stop) => {
+      if (done) stop()
+      else unlisten = stop
+    })
+    // Posted after subscribing so the reply cannot outrun the listener.
+    Promise.resolve().then(() => {
+      if (!done) post.call(window.chrome.webview, JSON.stringify({ kind: 'winraid-file-paths', id }), files)
+    })
+  })
+}
+
 /**
  * Builds the API object. `invoke` and `listen` are injected so the mapping is
  * testable without a Tauri runtime; `onNotPorted(error, command)` is the UI hook.
@@ -59,9 +96,7 @@ export function buildTauriApi({ invoke, listen, onNotPorted = () => {} }) {
         }
       })
     } else {
-      // getPathForFile is synchronous and Tauri hands drop paths to the webview
-      // through its own drag-drop event, not through File objects.
-      setPath(api, entry.path, () => '')
+      setPath(api, entry.path, (files) => pathsForFiles(files, listen))
     }
   }
   return api

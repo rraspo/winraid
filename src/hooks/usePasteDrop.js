@@ -186,9 +186,10 @@ export function usePasteDrop({
 
     // Native files first (drag from Windows Explorer, or browser images
     // that the source kindly cached as a real file).
-    const localPaths = Array.from(e.dataTransfer?.files ?? [])
-      .map((f) => window.winraid?.getPathForFile?.(f) ?? '')
-      .filter(Boolean)
+    const droppedFiles = Array.from(e.dataTransfer?.files ?? [])
+    const localPaths = droppedFiles.length
+      ? ((await window.winraid?.getPathsForFiles?.(droppedFiles)) ?? []).filter(Boolean)
+      : []
     if (localPaths.length) {
       await window.winraid?.queue.dropUpload(selectedId, pathRef.current, localPaths)
       return

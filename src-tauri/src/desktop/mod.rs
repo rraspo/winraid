@@ -8,6 +8,7 @@ pub mod activity;
 pub mod activity_format;
 pub mod autostart;
 pub mod clock;
+pub mod file_drop;
 pub mod logger;
 pub mod memory;
 pub mod notifications;

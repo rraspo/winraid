@@ -86,7 +86,7 @@ const channels = {
 
 window.winraid = {
   getVersion: () => Promise.resolve('0.0.0-preview'),
-  getPathForFile: (file) => (file?.name ?? ''),
+  getPathsForFiles: (files) => Promise.resolve(Array.from(files ?? []).map((file) => file?.name ?? '').filter(Boolean)),
   selectFolder: () => Promise.resolve(null),
   selectDownloadPath: () => Promise.resolve(null),
   showImageContextMenu: () => Promise.resolve({ ok: true }),
