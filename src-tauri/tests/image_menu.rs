@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use remote_common::*;
 use serde_json::{json, Value};
 use winraid_lib::image_menu::{
-    action_for_id, image_menu_for, run_image_action, ImageClipboard, ImageMenu, ImageMenuAction, ImageMenuItem,
+    action_for_id, download_request, image_menu_for, run_image_action, ImageClipboard, ImageMenu, ImageMenuAction, ImageMenuItem,
 };
 
 const CONNECTION: &str = "conn-1";
@@ -22,7 +22,7 @@ const PICTURE: &str = "/mnt/user/media/pics/cat.png";
 // ---------------------------------------------------------------------------
 
 #[test]
-fn the_menu_offers_copy_image_then_copy_image_address() {
+fn the_menu_offers_copy_image_then_copy_image_address_then_download() {
     let menu = image_menu_for(&json!(CONNECTION), &json!(PICTURE)).expect("a menu");
 
     assert_eq!(menu.connection_id, CONNECTION);
@@ -32,6 +32,7 @@ fn the_menu_offers_copy_image_then_copy_image_address() {
         [
             ImageMenuItem { id: "copy-image", label: "Copy image", action: ImageMenuAction::CopyImage },
             ImageMenuItem { id: "copy-image-address", label: "Copy image address", action: ImageMenuAction::CopyAddress },
+            ImageMenuItem { id: "download-image", label: "Download...", action: ImageMenuAction::Download },
         ]
     );
 }
@@ -61,9 +62,17 @@ fn a_picked_menu_id_maps_to_its_action() {
 
     assert_eq!(action_for_id(&menu, "copy-image"), Some(ImageMenuAction::CopyImage));
     assert_eq!(action_for_id(&menu, "copy-image-address"), Some(ImageMenuAction::CopyAddress));
+    assert_eq!(action_for_id(&menu, "download-image"), Some(ImageMenuAction::Download));
     for unknown in ["", "copy", "Copy image", "copy-image-address ", "delete"] {
         assert_eq!(action_for_id(&menu, unknown), None, "{unknown:?}");
     }
+}
+
+#[test]
+fn a_download_pick_asks_the_window_for_the_images_connection_and_path() {
+    let menu = image_menu_for(&json!(CONNECTION), &json!(PICTURE)).unwrap();
+
+    assert_eq!(download_request(&menu), json!({ "connectionId": CONNECTION, "remotePath": PICTURE }));
 }
 
 // ---------------------------------------------------------------------------

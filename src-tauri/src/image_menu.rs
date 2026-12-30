@@ -1,7 +1,6 @@
-//! The right-click menu of an image preview: `image:context-menu` and the
-//! `popupImageContextMenu` of `electron/main.js`. The menu popup and the
-//! clipboard are behind the caller; what the menu offers and what each item
-//! does are decided here.
+//! The right-click menu of an image preview: `image:context-menu`. The menu
+//! popup, the clipboard and the window are behind the caller; what the menu
+//! offers and what each item does are decided here.
 
 use serde_json::Value;
 
@@ -15,6 +14,9 @@ pub enum ImageMenuAction {
     CopyImage,
     /// Put the remote path on the clipboard as text.
     CopyAddress,
+    /// Ask the window to run its own download flow (Save dialog, then the
+    /// download job) for the image; see [`download_request`].
+    Download,
 }
 
 /// One entry of the menu.
@@ -32,7 +34,8 @@ pub struct ImageMenu {
     pub connection_id: String,
     pub remote_path: String,
     /// In display order: `copy-image` / `Copy image`, then
-    /// `copy-image-address` / `Copy image address`.
+    /// `copy-image-address` / `Copy image address`, then
+    /// `download-image` / `Download...`.
     pub items: Vec<ImageMenuItem>,
 }
 
@@ -51,6 +54,7 @@ pub fn image_menu_for(connection_id: &Value, remote_path: &Value) -> Option<Imag
         items: vec![
             ImageMenuItem { id: COPY_IMAGE_ID, label: "Copy image", action: ImageMenuAction::CopyImage },
             ImageMenuItem { id: COPY_ADDRESS_ID, label: "Copy image address", action: ImageMenuAction::CopyAddress },
+            ImageMenuItem { id: DOWNLOAD_ID, label: "Download...", action: ImageMenuAction::Download },
         ],
     })
 }
@@ -58,6 +62,16 @@ pub fn image_menu_for(connection_id: &Value, remote_path: &Value) -> Option<Imag
 /// Ids the native menu's items carry.
 pub const COPY_IMAGE_ID: &str = "copy-image";
 pub const COPY_ADDRESS_ID: &str = "copy-image-address";
+pub const DOWNLOAD_ID: &str = "download-image";
+
+/// Event the window hears when [`ImageMenuAction::Download`] is picked.
+pub const DOWNLOAD_REQUESTED_EVENT: &str = "image:download-requested";
+
+/// The payload of [`DOWNLOAD_REQUESTED_EVENT`]: `{ connectionId, remotePath }`
+/// of the image the menu was shown for.
+pub fn download_request(menu: &ImageMenu) -> Value {
+    serde_json::json!({ "connectionId": menu.connection_id, "remotePath": menu.remote_path })
+}
 
 /// The id-to-action dispatch of a menu event: the item of `menu` with that
 /// id, `None` for an id the menu does not hold.
@@ -76,6 +90,8 @@ pub trait ImageClipboard {
 /// `None` when it could not be had. `log(level, message)` takes the levels
 /// `info`, `warn` and `error`.
 ///
+/// - [`ImageMenuAction::Download`]: nothing happens here; the caller emits
+///   [`download_request`] to the window instead.
 /// - [`ImageMenuAction::CopyAddress`]: the remote path goes to the clipboard
 ///   as text, nothing else happens (no session call, no log).
 /// - [`ImageMenuAction::CopyImage`] without a session: nothing happens (no
@@ -98,6 +114,7 @@ pub async fn run_image_action<S: RemoteSession>(
 ) {
     let (connection_id, remote_path) = (&menu.connection_id, &menu.remote_path);
     match action {
+        ImageMenuAction::Download => {}
         ImageMenuAction::CopyAddress => {
             if let Err(error) = clipboard.write_text(remote_path) {
                 log("error", &format!("Copy image address failed [{connection_id}] {remote_path}: {error}"));

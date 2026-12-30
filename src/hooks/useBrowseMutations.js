@@ -1,18 +1,10 @@
 import { useState, useEffect, useCallback, useMemo } from 'react'
 import * as remoteFS from '../services/remoteFS'
 import * as moveProgress from '../services/moveProgress'
+import { joinLocalPath, downloadToChosenPath } from '../utils/downloadToChosenPath'
 
 function joinRemote(base, name) {
   return base === '/' ? `/${name}` : `${base}/${name}`
-}
-
-// Append a filename to a local-OS directory path, picking the separator
-// from whatever the base already uses (Windows folder dialogs return
-// backslash paths; if a forward-slash base ever sneaks in we accept it).
-function joinLocalPath(base, name) {
-  const trimmed = base.replace(/[/\\]+$/, '')
-  const sep = trimmed.includes('\\') ? '\\' : '/'
-  return `${trimmed}${sep}${name}`
 }
 
 function isOutsideRoot(remotePath, cfgRemotePath) {
@@ -105,11 +97,8 @@ export function useBrowseMutations({
   // A folder lands under the chosen folder, by its own name.
   const handleDownload = useCallback(async (remotePath, entryName, isDir) => {
     if (!selectedId) return
-    const localPath = await window.winraid?.selectDownloadPath(entryName, isDir)
-    if (!localPath) return
-    const destination = isDir ? joinLocalPath(localPath, entryName) : localPath
-    const res = await window.winraid?.downloads.start(selectedId, [{ remotePath, localPath, isDir }], destination)
-    if (!res?.ok) setStatus({ ok: false, msg: `Download failed: ${res?.error ?? 'could not start'}` })
+    const failure = await downloadToChosenPath(selectedId, remotePath, entryName, isDir)
+    if (failure) setStatus({ ok: false, msg: failure })
   }, [selectedId, setStatus])
 
   const handleConfirm = useCallback((checkoutPath, targetFolder, newSyncRoot) => {

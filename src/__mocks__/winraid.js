@@ -17,6 +17,7 @@ export function createWinraidMock(overrides = {}) {
     getPathsForFiles: vi.fn((files) => Promise.resolve(Array.from(files ?? []).map((f) => f?.path ?? '').filter(Boolean))),
     selectFolder: vi.fn().mockResolvedValue(null),
     showImageContextMenu: vi.fn().mockResolvedValue({ ok: true }),
+    onImageDownloadRequested: vi.fn().mockReturnValue(() => {}),
     url: {
       fetch: vi.fn().mockResolvedValue({ ok: true, mime: 'image/png', filename: 'fetched.png', bytes: new ArrayBuffer(4) }),
     },

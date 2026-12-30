@@ -10,14 +10,17 @@ use std::sync::Mutex;
 use serde_json::{json, Value};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::DialogExt;
 
 use crate::browse::{arg, BrowseState};
 use crate::commands::CommandError;
 use crate::desktop::logger::LogLevel;
-use crate::image_menu::{action_for_id, image_menu_for, run_image_action, ImageClipboard, ImageMenu};
+use crate::image_menu::{
+    action_for_id, download_request, image_menu_for, run_image_action, ImageClipboard, ImageMenu, ImageMenuAction,
+    DOWNLOAD_REQUESTED_EVENT,
+};
 use crate::pickers::{local_reveal as reveal_path, select_download_path, select_folder, FileManager, Pickers};
 use crate::shell::{self, MAIN_WINDOW};
 
@@ -147,6 +150,11 @@ pub fn on_menu_event(app: &AppHandle, id: &str) {
     let Some(state) = app.try_state::<ImageMenuState>() else { return };
     let Some(menu) = state.take() else { return };
     let Some(action) = action_for_id(&menu, id) else { return };
+    if action == ImageMenuAction::Download {
+        // The window owns the Save dialog and the download job.
+        let _ = app.emit_to(MAIN_WINDOW, DOWNLOAD_REQUESTED_EVENT, download_request(&menu));
+        return;
+    }
     let app = app.clone();
     // The action's future holds the clipboard and the logger across awaits
     // and is not `Send`, so it runs to completion on a thread of its own.

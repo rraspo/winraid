@@ -11,6 +11,8 @@ import BulkDeleteModal from './modals/BulkDeleteModal'
 import BulkMoveModal from './modals/BulkMoveModal'
 import MoveModal from './modals/MoveModal'
 import * as toast from '../services/toast'
+import { useImageDownloadRequest } from '../hooks/useImageDownloadRequest'
+import { downloadToChosenPath } from '../utils/downloadToChosenPath'
 
 // The wall keeps itself topped up to at least this many walked files
 // whenever the pool still has more to offer, and pulls another page of
@@ -249,6 +251,12 @@ export default function PlayOverlay({ connectionId, path, onClose, remoteBasePat
     [playlist, fileVersions],
   )
   const quickLookFile = quickLookFiles[index] ?? null
+
+  const handleImageDownload = useCallback(async (remotePath, name) => {
+    const failure = await downloadToChosenPath(connectionId, remotePath, name, false)
+    if (failure) toast.show({ msg: failure, type: 'error' })
+  }, [connectionId])
+  useImageDownloadRequest({ enabled: isViewerOpen && !playbackSuspended, connectionId, onDownload: handleImageDownload })
 
   const handleQuickLookNavigate = useCallback((navigatedFile) => {
     const targetIndex = playlist.findIndex((playFile) => playFile.path === navigatedFile.path)
