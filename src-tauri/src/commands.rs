@@ -133,6 +133,8 @@ pub const PORTED: &[&str] = &[
     "dialog_select_download_path",
     "local_reveal",
     "image_context_menu",
+    "update_check",
+    "update_install",
 ];
 
 #[derive(Debug, Serialize)]

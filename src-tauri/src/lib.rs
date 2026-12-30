@@ -14,6 +14,7 @@ pub mod remote;
 pub mod setup;
 pub mod shell;
 pub mod size;
+pub mod updater;
 pub mod transfer;
 pub mod verify;
 pub mod watcher;
@@ -131,6 +132,8 @@ pub fn run() {
         native::dialog_select_download_path,
         native::local_reveal,
         native::image_context_menu,
+        updater::update_check,
+        updater::update_install,
     ];
 
     let app = tauri::Builder::default()
@@ -145,6 +148,7 @@ pub fn run() {
         .plugin(tauri_plugin_autostart::Builder::new().args([START_HIDDEN_ARG]).build())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_clipboard_manager::init())
         .on_menu_event(|app, event| native::on_menu_event(app, event.id().as_ref()))
         .register_asynchronous_uri_scheme_protocol(media::PROTOCOL_SCHEME, |context, request, responder| {
@@ -152,6 +156,7 @@ pub fn run() {
         })
         .manage(shell::ShellState::default())
         .manage(native::ImageMenuState::default())
+        .manage(updater::UpdaterState::default())
         .invoke_handler(move |invoke| {
             // Everything the renderer can call goes through window.winraid, so
             // any app command that is not ported yet is answered here with one
@@ -217,6 +222,7 @@ pub fn run() {
             }
             shell::carry_over_autostart_once(&handle);
             shell::whats_new_on_launch(&handle, start_hidden);
+            updater::check_on_launch(&handle);
             shell::start_activity_flusher(&handle);
             // Jobs left PENDING by the last session resume from queue.json,
             // the file the Electron build writes too.
