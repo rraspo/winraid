@@ -8,8 +8,12 @@ on:
 jobs:
   release:
     runs-on: windows-latest
+    timeout-minutes: 60
     permissions:
       contents: write
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
         with:
@@ -19,33 +23,64 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
       - run: npm ci
       - run: npm test
-      - run: npm run build
-      - run: npm run clean:gyp
+      # The installer takes its version from src-tauri, which the release
+      # script stamps; a tag that disagrees would publish a mislabelled build.
+      - name: Check the Tauri version matches the tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          [ "v$version" = "$TAG" ] || { echo "::error::src-tauri is at $version but the tag is $TAG"; exit 1; }
       - name: Write release notes
         run: node scripts/release-notes.js ${{ github.ref_name }} > release-notes.md
-      # electron-builder uploads the installer and its blockmap in parallel, and
-      # each upload creates the release when none exists, splitting the files
-      # over two releases. Both reuse a draft that is already there.
-      - name: Create the draft release
+      # The signing key lives only in the repository secrets and is read by the
+      # build step alone. tauri build signs the installer with it; the installed
+      # app refuses any update that does not verify against the public key in
+      # src-tauri/tauri.conf.json.
+      - name: Build the signed Windows installer
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npx tauri build
+      # Give the installer the name users already know, then write the two
+      # update feeds that point at it.
+      - name: Collect the release files
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          bundle=src-tauri/target/release/bundle/nsis
+          mkdir -p dist-release
+          cp "$bundle/WinRaid_${version}_x64-setup.exe" "dist-release/WinRaid-Setup-${version}.exe"
+          cp "$bundle/WinRaid_${version}_x64-setup.exe.sig" "dist-release/WinRaid-Setup-${version}.exe.sig"
+          node scripts/updater-manifests.js "$TAG" "dist-release/WinRaid-Setup-${version}.exe" release-notes.md dist-release
+          ls -l dist-release
+      - name: Create the draft release with its files
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create ${{ github.ref_name }} --draft --verify-tag --title ${{ github.ref_name }} --notes-file release-notes.md
-      - name: Build the Windows installer and upload it to the draft
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npx electron-builder --win --publish always
-      # The auto-updater only sees published releases, so nobody is offered one
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes-file release-notes.md \
+            "dist-release/WinRaid-Setup-${version}.exe" \
+            "dist-release/WinRaid-Setup-${version}.exe.sig" \
+            dist-release/latest.json \
+            dist-release/latest.yml
+      # Installed copies only see published releases, so nobody is offered one
       # that is still missing files.
       - name: Publish the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
-        shell: bash
         run: |
           assets=$(gh release view "$TAG" --json assets --jq '.assets[].name')
-          for file in latest.yml "WinRaid-Setup-${TAG#v}.exe" "WinRaid-Setup-${TAG#v}.exe.blockmap"; do
+          for file in latest.json latest.yml "WinRaid-Setup-${TAG#v}.exe" "WinRaid-Setup-${TAG#v}.exe.sig"; do
             grep -qxF "$file" <<< "$assets" || { echo "::error::$file is missing from the draft release"; exit 1; }
           done
           gh release edit "$TAG" --draft=false --latest
