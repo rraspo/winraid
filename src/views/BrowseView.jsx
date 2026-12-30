@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
+import { useImageDownloadRequest } from '../hooks/useImageDownloadRequest'
 import { createPortal } from 'react-dom'
 import {
   ChevronRight, ChevronDown, HardDrive,
@@ -96,17 +97,6 @@ export default function BrowseView({
     handleExternalDrop,
   } = browse
 
-  // The native image menu's Download item arrives as an event. Only the tab
-  // that has the preview open answers it, so tabs on the same connection do
-  // not each open a Save dialog.
-  useEffect(() => {
-    if (!active || !showQuickLook || !selectedId) return undefined
-    return window.winraid?.onImageDownloadRequested?.(({ connectionId, remotePath }) => {
-      if (connectionId !== selectedId || typeof remotePath !== 'string') return
-      return handleDownload(remotePath, remotePath.split('/').pop(), false)
-    })
-  }, [active, showQuickLook, selectedId, handleDownload])
-
   // Tells the tab strip which folder this tab is showing, so files dragged
   // from another tab and dropped on this tab's header land here.
   useEffect(() => {
@@ -200,6 +190,11 @@ export default function BrowseView({
 
   const [diskUsage, setDiskUsage]             = useState(null)
   const [showPlay, setShowPlay]               = useState(false)
+
+  // Only the tab that has the preview open answers the image menu's
+  // Download, and not while Play is on top (it answers for its own viewer).
+  const handleImageDownload = useCallback((remotePath, name) => handleDownload(remotePath, name, false), [handleDownload])
+  useImageDownloadRequest({ enabled: active && showQuickLook && !showPlay, connectionId: selectedId, onDownload: handleImageDownload })
   // Non-null while the Properties dialog is open: an array of one entry
   // (single selection or a per-row "..."/right-click Properties) or several
   // (an overflow-menu "Properties" opened over a multi-selection).
