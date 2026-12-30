@@ -5,8 +5,8 @@
 //! Manager.
 
 use winraid_lib::desktop::autostart::{
-    carry_over_autostart, startup_approved_state, AutostartCall, ElectronLoginItem, AUTOSTART_CARRIED_KEY,
-    ELECTRON_RUN_VALUE_NAMES, RUN_KEY, STARTUP_APPROVED_RUN_KEY,
+    carry_over_autostart, electron_values_to_remove, startup_approved_state, AutostartCall, ElectronLoginItem,
+    AUTOSTART_CARRIED_KEY, ELECTRON_RUN_VALUE_NAMES, PLUGIN_RUN_VALUE_NAME, RUN_KEY, STARTUP_APPROVED_RUN_KEY,
 };
 
 fn item(run_value_present: bool, startup_approved: Option<Vec<u8>>) -> ElectronLoginItem {
@@ -72,4 +72,12 @@ fn once_carried_over_the_choice_is_left_to_the_plugin() {
     assert_eq!(carry_over_autostart(&item(true, None), true), AutostartCall::Leave);
     assert_eq!(carry_over_autostart(&ElectronLoginItem::default(), true), AutostartCall::Leave);
     assert_eq!(carry_over_autostart(&item(true, Some(vec![0x03])), true), AutostartCall::Leave);
+}
+
+#[test]
+fn the_old_electron_entry_is_cleaned_up_but_never_the_plugins_own() {
+    let removed = electron_values_to_remove();
+    assert!(removed.contains(&"com.winraid.app"), "the Electron login item is removed once carried over");
+    assert!(!removed.contains(&PLUGIN_RUN_VALUE_NAME), "the plugin writes its own entry under this name");
+    assert!(removed.iter().all(|name| ELECTRON_RUN_VALUE_NAMES.contains(name)));
 }

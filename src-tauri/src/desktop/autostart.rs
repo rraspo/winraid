@@ -21,6 +21,17 @@ pub const STARTUP_APPROVED_RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentV
 /// `appId`), and a hand-made entry is usually the product name.
 pub const ELECTRON_RUN_VALUE_NAMES: &[&str] = &["com.winraid.app", "WinRaid"];
 
+/// The value name the autostart plugin writes its own entry under (the
+/// product name), shared with a hand-made Electron entry.
+pub const PLUGIN_RUN_VALUE_NAME: &str = "WinRaid";
+
+/// The Electron entries to delete once the choice is carried over, so the
+/// old build does not also start at sign-in. The plugin's own name is left:
+/// enabling the plugin rewrites that value to point at this build.
+pub fn electron_values_to_remove() -> Vec<&'static str> {
+    ELECTRON_RUN_VALUE_NAMES.iter().copied().filter(|name| *name != PLUGIN_RUN_VALUE_NAME).collect()
+}
+
 /// Top-level config key set once the carry-over has run.
 pub const AUTOSTART_CARRIED_KEY: &str = "autostartCarriedOver";
 

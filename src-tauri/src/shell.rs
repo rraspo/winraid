@@ -588,6 +588,26 @@ fn read_electron_login_item() -> ElectronLoginItem {
     ElectronLoginItem::default()
 }
 
+/// Deletes the Electron build's `Run` entry and its Task Manager record once
+/// the choice lives in the plugin's entry. A value that is already gone is
+/// not an error.
+#[cfg(windows)]
+fn remove_electron_login_item() {
+    use crate::desktop::autostart::{electron_values_to_remove, RUN_KEY, STARTUP_APPROVED_RUN_KEY};
+    use windows::core::HSTRING;
+    use windows::Win32::System::Registry::{RegDeleteKeyValueW, HKEY_CURRENT_USER};
+
+    for name in electron_values_to_remove() {
+        for key in [RUN_KEY, STARTUP_APPROVED_RUN_KEY] {
+            // SAFETY: deletes one named value under a per-user key; no buffers.
+            let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(name)) };
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn remove_electron_login_item() {}
+
 /// Carries the "start with Windows" choice over to the autostart plugin
 /// once, then records that it ran. Skipped for a `WINRAID_USER_DATA` run:
 /// the plugin's entry is per user, not per data folder, so a test run must
@@ -616,6 +636,7 @@ pub fn carry_over_autostart_once<R: Runtime>(app: &AppHandle<R>) {
     match result {
         Ok(()) => {
             log(app, LogLevel::Info, &format!("Start with Windows carried over from the Electron build: {call:?}"));
+            remove_electron_login_item();
             if let Err(reason) = store.set_backend(AUTOSTART_CARRIED_KEY, Value::Bool(true)) {
                 log(app, LogLevel::Warn, &format!("The autostart carry-over could not be recorded: {reason}"));
             }
