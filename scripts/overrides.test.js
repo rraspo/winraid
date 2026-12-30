@@ -29,8 +29,9 @@ function resolveFrom(dependentPath, name) {
 // "<dependent>><package>". Each one names the calls that were read and why they
 // still work; anything not listed here must accept its forced version as is.
 const REVIEWED = {
-  // Uses tar only as tar.create({ file }) and tar.extract({ file }), which tar 8 keeps.
-  'node_modules/app-builder-lib>tar': '8.1.3',
+  // Uses tar only as tar.create({ file, portable, cwd, prefix }) and
+  // tar.extract({ file, cwd, strip }), which tar 8 keeps; checked again on 8.2.3.
+  'node_modules/app-builder-lib>tar': '8.2.3',
   // Drives node-gyp's programmatic runner, unchanged in 13; 13 is the release built for tar 8.
   'node_modules/@electron/rebuild>node-gyp': '13.2.0',
 }
